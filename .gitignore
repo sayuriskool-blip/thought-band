@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.DS_Store
+watch-app/node_modules/
+watch-app/dist/
+watch-app/secrets.js

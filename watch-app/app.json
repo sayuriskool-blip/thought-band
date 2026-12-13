@@ -1,0 +1,31 @@
+{
+  "configVersion": "v2",
+  "app": {
+    "appId": 9387410,
+    "appName": "Thought Band",
+    "appType": "app",
+    "version": { "code": 1, "name": "0.1.0" },
+    "icon": "icon.png",
+    "vender": "personal",
+    "description": "One-tap voice journal recorder; syncs to your Mac when you choose"
+  },
+  "permissions": ["data:os.mic.record", "data:os.device.info", "device:os.mic"],
+  "runtime": {
+    "apiVersion": { "compatible": "3.0", "target": "3.0", "minVersion": "3.0" }
+  },
+  "targets": {
+    "bip6": {
+      "platforms": [
+        { "name": "bip6v1", "deviceSource": 9765120 },
+        { "name": "bip6v2", "deviceSource": 9765121 },
+        { "name": "bip6v3", "deviceSource": 10158337 }
+      ],
+      "module": {
+        "page": { "pages": ["page/index.page"] },
+        "app-side": { "path": "app-side/index" }
+      }
+    }
+  },
+  "defaultLanguage": "en-US",
+  "i18n": { "en-US": { "appName": "Thought Band" } }
+}
