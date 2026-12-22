@@ -111,3 +111,18 @@ fallback with its 60-second limit.
   ($99/yr) avoids that.
 - **Phase 4 (optional) — GitHub mirror:** `~/ThoughtBand/journal` is already laid out as a repo. Add a private
   remote and the server commits + pushes entries (not audio) after each batch.
+
+## Later: early warning (idea, not started)
+
+Research and reasoning: [RESEARCH.md](RESEARCH.md). None of this is built or tested. What it would need from this repo:
+
+- **Sleep import (suggested next):** no phase above brings in sleep data. Options are the Zepp OS `Sleep` sensor API in the
+  watch app, or Apple Health in the Phase 3 iPhone app. Resting heart rate and steps could come the same way.
+- **Daily rating and medication log:** mood, energy and sleep need, plus doses, missed doses and changes, all timestamped.
+- **Keep the raw audio.** The server already stores it in `audio/`. Later voice analysis and personal models depend on it.
+  Check that the watch's Opus recordings are good enough for pitch and pause analysis.
+- **Baseline alerts first, silently:** compare each day with the person's own normal on the same medication. A personal
+  model comes later, only if it beats the baseline.
+- **Jitteriness is limited:** Zepp's docs say background services can't use the accelerometer. A short stillness test
+  while recording is the likely substitute.
+- **Privacy:** audio currently goes to Groq for transcription. Move that to a local model before anyone else tests this.
