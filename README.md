@@ -5,6 +5,7 @@ stores the audio, transcribes it word for word with Groq Whisper, and keeps a ch
 app to read.
 
 Plan, comparison with existing apps, and what is verified vs. still needs the real watch: [docs/PLAN.md](docs/PLAN.md).
+Similar products, bipolar early-warning research and FDA notes: [docs/RESEARCH.md](docs/RESEARCH.md).
 
 ## Layout
 
