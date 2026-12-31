@@ -18,7 +18,8 @@ Similar products, bipolar early-warning research and FDA notes: [docs/RESEARCH.m
 ## Using it
 
 On the watch: open **Thought Band**. Recording starts. To stop, tap **STOP**, press the button, or just leave the app;
-the recording is kept in every case, up to 30 minutes each. Recordings stay on the watch until you tap **Sync** and the
+the recording is meant to be kept in every case, up to 30 minutes each (not yet proven on a real watch, see
+[docs/PLAN.md](docs/PLAN.md)). Recordings stay on the watch until you tap **Sync** and the
 computer confirms each one. To sync without recording, tap **Discard** first, then **Sync**. An interrupted sync
 continues where it stopped. Sync before installing a new watch build.
 
@@ -58,6 +59,10 @@ powershell -ExecutionPolicy Bypass -File tools\install_service.ps1 status    # o
 
 The server runs without a window while you are signed in and restarts within a minute if it stops. After a restart
 of the PC it runs only once someone has signed in. A new setup listens only on the PC itself.
+
+The first install creates `%USERPROFILE%\ThoughtBand\config.json`. In it, set `"transcriber": "local"` to use the GPU, and
+`"upload_port"` (for example `8788`) if the phone will send recordings, then run the `install` line again. Until then the
+server stores recordings but waits for a Groq key before it transcribes them.
 
 ## Setting up on a Mac
 
