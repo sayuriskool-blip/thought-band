@@ -25,6 +25,8 @@ cat > "$PLIST" <<EOF
 </dict></plist>
 EOF
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+# bootout returns before the old server has stopped, and bootstrap fails until it has
+for _ in $(seq 30); do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 1; done
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-sleep 2
+sleep 3
 curl -fsS "http://127.0.0.1:$(/usr/bin/python3 -c "import json;print(json.load(open('$DATA/config.json')).get('port',8787))")/health" && echo
