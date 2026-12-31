@@ -1,1 +1,2 @@
-export const getDiskInfo = () => ({ total: 128e6, free: 100e6 })
+import { knobs } from './knobs.mjs'
+export const getDiskInfo = () => ({ total: 128e6, free: knobs.free })

@@ -46,23 +46,54 @@ def parse_packets(data: bytes, strict: bool = False) -> Tuple[List[bytes], int]:
 
     A recording cut off mid-write (watch app killed, battery died) leaves a
     partial last frame. In non-strict mode that tail is dropped and reported
-    instead of failing the whole recording.
+    instead of failing the whole recording. A zero-length frame carries no
+    audio and is skipped; what follows it is kept.
     """
     packets = []
     off = 0
+    end = 0  # just after the last frame that had audio
     n = len(data)
     while off + 8 <= n:
         size = struct.unpack_from(">I", data, off)[0]
-        if size == 0 or size > 1275 * 3 or off + 8 + size > n:
+        if size == 0:
+            off += 8
+            continue
+        if size > 1275 * 3 or off + 8 + size > n:
             break
         packets.append(bytes(data[off + 8: off + 8 + size]))
         off += 8 + size
-    trailing = n - off
+        end = off
+    trailing = n - end
     if strict and trailing:
         raise ZeppOpusError("%d trailing bytes after last packet" % trailing)
     if not packets:
         raise ZeppOpusError("no Zepp Opus packets found")
     return packets, trailing
+
+
+def measure(data: bytes, max_seconds: float) -> Tuple[float, int, bool]:
+    """(seconds, trailing bytes, too long?) without decoding and without keeping the packets.
+
+    A few bytes can claim a tenth of a second, so size says little about how much memory decoding
+    needs. Stops at the limit, where the seconds are then only "at least"."""
+    limit = max_seconds * OGG_RATE
+    max_packets = max_seconds * 400  # 2.5 ms, the shortest there is; also bounds frames claiming 0 ms
+    off = end = samples = count = 0
+    n = len(data)
+    while off + 8 <= n:
+        size = struct.unpack_from(">I", data, off)[0]
+        if size > 1275 * 3 or off + 8 + size > n:
+            break
+        if size:
+            samples += samples_per_packet(data[off + 8: off + 10] if size > 1 else data[off + 8: off + 9])
+            count += 1
+            end = off + 8 + size
+            if samples > limit or count > max_packets:
+                return samples / OGG_RATE, 0, True
+        off += 8 + size
+    if not count:
+        raise ZeppOpusError("no Zepp Opus packets found")
+    return samples / OGG_RATE, n - end, False
 
 
 def samples_per_packet(packet: bytes) -> int:
@@ -83,6 +114,32 @@ def samples_per_packet(packet: bytes) -> int:
     else:
         count = (packet[1] & 0x3F) if len(packet) > 1 else 1
     return frame * count
+
+
+def split(packets: List[bytes], max_seconds: float, max_bytes: int) -> List[List[bytes]]:
+    """Cut a very long recording into pieces that fit both limits.
+
+    Cuts are made where the packets are smallest for half a second, within the last minute
+    of each piece: the encoder spends the fewest bytes on pauses, so words are rarely split."""
+    pieces, start = [], 0
+    while start < len(packets):
+        end, samples, size = start, 0, 0
+        while end < len(packets):
+            samples += samples_per_packet(packets[end])
+            size += len(packets[end])
+            if end > start and (samples > max_seconds * OGG_RATE or size > max_bytes):
+                break
+            end += 1
+        if end < len(packets):
+            per_second = max(1, int(OGG_RATE / max(120, samples_per_packet(packets[start]))))
+            window = max(1, per_second // 2)
+            first = max(start + (end - start) // 2, end - 60 * per_second)
+            if end - window > first:
+                at = min(range(first, end - window), key=lambda i: sum(map(len, packets[i:i + window])))
+                end = at + window // 2
+        pieces.append(packets[start:max(end, start + 1)])
+        start += len(pieces[-1])
+    return pieces
 
 
 def duration_seconds(packets: List[bytes]) -> float:

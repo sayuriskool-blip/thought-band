@@ -3,7 +3,7 @@
 
   python3 tools/simulate_watch.py https://HOST TOKEN path/to/file.opus [--start ISO] [--chunk N]
 
-Mirrors watch-app/page/sync.js (chunking, CRC32, metadata) and
+Mirrors watch-app/lib/sync.js (chunking, CRC32, metadata) and
 watch-app/app-side/index.js (JSON body = header fields + base64 payload).
 """
 
@@ -33,15 +33,17 @@ def relay(base: str, token: str, path: str, fields: dict, payload: bytes = b"") 
 
 
 def upload(base: str, token: str, rid: str, data: bytes, meta: dict, chunk: int = 16384) -> dict:
+    skipped = False
     total = max(1, (len(data) + chunk - 1) // chunk)
     for i in range(total):
         r = relay(base, token, "/v1/chunk", {"rid": rid, "idx": i, "total": total}, data[i * chunk:(i + 1) * chunk])
         if not r.get("ok"):
             raise RuntimeError("chunk %d failed: %s" % (i, r))
         if r.get("already_committed"):
+            skipped = True  # the watch stops reading the file here, so it has no CRC to send
             break
     res = relay(base, token, "/v1/commit", {"rid": rid, "total": total, "size": len(data),
-                                            "crc32": zlib.crc32(data) & 0xFFFFFFFF, "meta": meta})
+                                            "crc32": None if skipped else zlib.crc32(data), "meta": meta})
     # The watch deletes its copy only on exactly this condition:
     res["safe_to_delete"] = bool(res.get("ok") and res.get("rid") == rid and res.get("bytes") == len(data))
     return res

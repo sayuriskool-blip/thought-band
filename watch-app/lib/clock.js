@@ -3,7 +3,17 @@ import { Time } from '@zos/sensor'
 
 const pad = (n) => (n < 10 ? '0' : '') + n
 
+// Never throws: a clock problem must not stop a recording from starting or being saved.
 export function now() {
+  try {
+    return fromSensor()
+  } catch (e) {
+    console.log('[tb] Time sensor failed', e)
+    return { utcMs: Date.now(), local: null, tzMin: null, dateNow: Date.now() }
+  }
+}
+
+function fromSensor() {
   const t = new Time()
   const utcMs = t.getTime()
   const y = t.getFullYear()
