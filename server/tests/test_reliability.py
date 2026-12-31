@@ -556,7 +556,10 @@ class ServerTest(HttpBase):
         with mock.patch.object(server, "HEADER_SECONDS", 0.3, create=True):
             with socket.create_connection(("127.0.0.1", self.port), timeout=8) as s:
                 s.sendall(b"GET /health HTTP/1.1\r\nX: ")
-                self.assertEqual(s.recv(10), b"")
+                try:
+                    self.assertEqual(s.recv(10), b"")
+                except ConnectionResetError:
+                    pass  # closed as well
 
     def test_dripping_body_is_closed(self):
         with mock.patch.object(server, "BODY_SECONDS", 0.5, create=True):
@@ -645,6 +648,7 @@ class PublicPortTest(HttpBase):
         self.assertEqual(self.call("GET", "/health")[0], 200)
 
     def test_journal_cannot_be_read_even_with_the_read_token(self):
+        self.httpd.app.allow_anonymous = lambda: True  # this test makes many such requests on purpose
         self.upload("tb-1", audio())
         self.store.mark_transcribed("tb-1", "private words", {}, "m")
         basic = {"Authorization": "Basic " + base64.b64encode(("me:" + self.READ).encode()).decode()}
@@ -673,8 +677,10 @@ class PublicPortTest(HttpBase):
 
     def test_wrong_tokens_wait_and_the_watch_does_not(self):
         with mock.patch.object(server, "BAD_TOKEN_DELAY", 1.5):
-            guesses = [threading.Thread(target=self.call, args=("POST", "/v1/chunk", {"a": 1}, "bad%d" % i))
-                       for i in range(20)]
+            def guess(i):
+                with contextlib.suppress(ConnectionError):  # those beyond the first few are dropped
+                    self.call("POST", "/v1/chunk", {"a": 1}, "bad%d" % i)
+            guesses = [threading.Thread(target=guess, args=(i,)) for i in range(20)]
             t = time.time()
             [g.start() for g in guesses]
             time.sleep(0.2)

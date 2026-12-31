@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import socket
+import struct
 import sys
 import threading
 import time
@@ -40,6 +41,7 @@ from .store import Limits, Store, StoreError, clean_local, day_of, is_disk_full
 log = logging.getLogger("thoughtband.server")
 MAX_BODY = 64 * 1024 * 1024
 UNAUTH_UPLOAD_BODY = 4 * 1024 * 1024  # DuDu sends its key inside the body; 60 s of Opus is far below this
+DISCARD_BODY = 1024 * 1024
 PUBLIC_MAX_BODY = 64 * 1024           # a watch chunk is 12 KB raw, 16 KB as base64
 # Far above normal use (30 minutes of recording is 5 to 15 MB); config.json can change the last three.
 PUBLIC_LIMITS = Limits(staged=512 * 2 ** 20, daily_bytes=1024 * 2 ** 20, daily_seconds=12 * 3600, total_bytes=50 * 2 ** 30)
@@ -49,11 +51,17 @@ SOCKET_SECONDS = 30    # longest silence on a connection
 MAX_CONNECTIONS = 48
 BAD_TOKEN_DELAY = 1.0
 BAD_TOKEN_WAITERS = 8
+ANONYMOUS_PER_SECOND = 10  # requests without the token on the internet-facing port, after a burst of 40
+ANONYMOUS_BURST = 40
 VERSION = "0.1.0"
 DUDU_NAME = re.compile(r"record_(\d{8})_(\d{6})")
 
 
 STATUS = {"RID_CONFLICT": 409, "TOO_LARGE": 413, "STAGING_FULL": 507, "STORAGE_LIMIT": 507, "DAILY_LIMIT": 507}
+
+
+class Dropped(ConnectionError):
+    """Close without an answer, and without leaving a port reserved."""
 
 
 class App:
@@ -65,6 +73,8 @@ class App:
                  limits: Limits = PUBLIC_LIMITS):
         self.limits = limits if upload_only else None
         self.upload_only = upload_only
+        self._lock = threading.Lock()
+        self._budget, self._budget_at = float(ANONYMOUS_BURST), time.monotonic()
         self._penalty = threading.BoundedSemaphore(BAD_TOKEN_WAITERS)
         self.store = store
         self.upload_token = upload_token
@@ -80,14 +90,28 @@ class App:
         got = presented.encode("utf-8", "surrogatepass")
         return any(t and hmac.compare_digest(got, t.encode("utf-8")) for t in ok)
 
+    def allow_anonymous(self) -> bool:
+        """Is there budget left for a request without a valid token? Every connection closed normally keeps one
+        of the computer's 16,000 or so temporary ports busy for minutes, so a flood of quick answers could
+        cut off all its other connections."""
+        with self._lock:
+            now = time.monotonic()
+            self._budget = min(ANONYMOUS_BURST, self._budget + (now - self._budget_at) * ANONYMOUS_PER_SECOND)
+            self._budget_at = now
+            if self._budget < 1:
+                return False
+            self._budget -= 1
+            return True
+
     def slow_down(self) -> None:
         """Called after a wrong token. Behind a tunnel every client has the same address, so nobody is
-        ever locked out: a wrong guess just waits, and a right token never does."""
-        if self._penalty.acquire(blocking=False):
-            try:
-                time.sleep(BAD_TOKEN_DELAY)
-            finally:
-                self._penalty.release()
+        ever locked out: a wrong guess just waits, and a right token never does. Too many at once are dropped."""
+        if not self._penalty.acquire(blocking=False):
+            raise Dropped("too many wrong tokens")
+        try:
+            time.sleep(BAD_TOKEN_DELAY)
+        finally:
+            self._penalty.release()
 
     def authorized(self, handler: "Handler", scope: str, body: Optional[Dict[str, Any]] = None) -> bool:
         auth = handler.headers.get("Authorization", "")
@@ -137,6 +161,8 @@ def make_handler(app: App):
         def _body(self, limit: int) -> Dict[str, Any]:
             n = self._length()
             if n <= 0 or n > limit:
+                if n <= DISCARD_BODY:
+                    self._discard(n)
                 raise StoreError("BAD_BODY_SIZE")
             self.server.set_deadline(self.connection, BODY_SECONDS)
             raw = self.rfile.read(n)
@@ -151,17 +177,25 @@ def make_handler(app: App):
                 raise StoreError("BAD_JSON")
             return obj
 
+        def _discard(self, n: int) -> None:
+            """Read and drop a body that will not be used: closing with unread data can reset the connection
+            before the client sees the answer."""
+            self.server.set_deadline(self.connection, HEADER_SECONDS)
+            while n > 0:
+                got = len(self.rfile.read(min(n, 65536)))
+                if not got:
+                    break
+                n -= got
+            self.server.set_deadline(self.connection, None)
+
         def _refuse(self, code: int, error: str) -> None:
-            """Answer without using the body. A small body is read and dropped first, because closing
-            with unread data can reset the connection before the client sees the answer."""
+            """Answer without using the body."""
             try:
                 n = self._length()
             except StoreError:
                 n = 0
-            if 0 < n <= PUBLIC_MAX_BODY:
-                self.server.set_deadline(self.connection, HEADER_SECONDS)
-                self.rfile.read(n)
-                self.server.set_deadline(self.connection, None)
+            if n <= PUBLIC_MAX_BODY:
+                self._discard(n)
             if code == 401:
                 app.slow_down()
             self._send(code, {"ok": False, "error": error})
@@ -171,6 +205,8 @@ def make_handler(app: App):
             path = urlparse(self.path).path[:80]
             try:
                 try:
+                    if app.upload_only and not app.authorized(self, "upload") and not app.allow_anonymous():
+                        raise Dropped("too many requests without the token")
                     what()
                 except (ConnectionError, TimeoutError, socket.timeout):
                     raise
@@ -187,7 +223,10 @@ def make_handler(app: App):
                     full = is_disk_full(e)
                     self._send(507 if full else 500, {"ok": False, "error": "DISK_FULL" if full else "SERVER_ERROR"})
             except (ConnectionError, TimeoutError, socket.timeout) as e:
-                log.info("connection lost on %s: %s", ascii(path), e)
+                if isinstance(e, Dropped):
+                    _reset(self.connection)
+                else:
+                    log.info("connection lost on %s: %s", ascii(path), e)
                 self.close_connection = True
 
         def do_GET(self):
@@ -407,19 +446,24 @@ class Server(ThreadingHTTPServer):
             log.exception("error on a connection")
 
 
+def _reset(conn) -> None:
+    """Close at once with a reset. A normal close would keep the port reserved for minutes."""
+    try:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+        socket.close(conn.detach())  # detached, so later calls find an invalid socket and never a reused number
+    except OSError:
+        pass
+
+
 def _cut(conn) -> None:
-    """Make a blocked read or write on this connection fail; its own thread then closes it."""
+    """Make another thread's blocked read or write on this connection fail; that thread then closes it."""
+    if os.name == "nt":
+        _reset(conn)  # shutdown() would not wake it
+        return
     try:
         conn.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
-    if os.name == "nt":
-        # There, shutdown() does not wake a thread that is waiting to read; closing the handle does.
-        # detach() first, so that thread finds an invalid socket and never a reused number.
-        try:
-            socket.close(conn.detach())
-        except OSError:
-            pass
 
 
 def serve(store: Store, upload_token: str, read_token: str, host: str, port: int,

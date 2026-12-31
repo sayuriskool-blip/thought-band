@@ -134,24 +134,38 @@ class QuotaTest(HttpBase):
         self.assertLessEqual(peak, server.MAX_CONNECTIONS)
 
     def test_real_requests_survive_a_flood_of_wrong_tokens(self):
-        stop, codes = threading.Event(), []
+        # At most 1500 connections: more would use up this computer's own temporary ports.
+        codes, answers = [], []
 
         def flood():
-            while not stop.is_set():
+            for _ in range(10):
                 try:
-                    self.call("POST", "/v1/chunk", {"a": 1}, "wrong")
+                    answers.append(self.call("POST", "/v1/chunk", {"a": 1}, "wrong")[0])
                 except OSError:
-                    pass
+                    answers.append("dropped")
         threads = [threading.Thread(target=flood, daemon=True) for _ in range(150)]
         [t.start() for t in threads]
-        try:
-            time.sleep(1)
-            for i in range(20):
-                codes.append(self.send_recording("tb-%d" % i, audio(seed=i), self.UP)[0])
-        finally:
-            stop.set()
-            [t.join(30) for t in threads]
+        for i in range(20):
+            codes.append(self.send_recording("tb-%d" % i, audio(seed=i), self.UP)[0])
+        [t.join(60) for t in threads]
         self.assertEqual(codes, [200] * 20)
+        self.assertLess(answers.count(401), 300)
+        self.assertGreater(answers.count("dropped"), 1000)
+        if os.name == "nt":  # dropped connections must not keep ports reserved
+            out = subprocess.run(["netstat", "-n", "-p", "TCP"], capture_output=True, text=True).stdout
+            waiting = [x for x in out.splitlines() if "TIME_WAIT" in x and ":%d " % self.port in x]
+            self.assertLess(len(waiting), 700)
+
+    def test_requests_without_the_token_have_a_budget_and_the_watch_does_not(self):
+        def health(token):
+            try:
+                return self.call("GET", "/health", token=token)[0]
+            except OSError:
+                return "dropped"
+        with mock.patch.object(server, "ANONYMOUS_PER_SECOND", 0):
+            got = [health(None) for _ in range(60)]
+            self.assertEqual((got[0], got[-1], got.count(200)), (200, "dropped", server.ANONYMOUS_BURST))
+            self.assertEqual([health(self.UP) for _ in range(20)], [200] * 20)
 
 
 class QueueTest(Base):

@@ -417,6 +417,8 @@ class Store:
         few seconds, so it goes last; and even then the watch still has the file and sends it again."""
         staging = self._staging()
         used = sum(v[0] for k, v in staging.items() if k != rid) + size
+        if used <= limit:
+            return
         for victim in sorted((k for k in staging if k != rid), key=lambda k: staging[k][1]):
             if used <= limit:
                 break
