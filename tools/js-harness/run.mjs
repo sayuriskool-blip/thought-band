@@ -10,24 +10,25 @@ globalThis.fetch = ((nodeFetch) => async (opts) => {
     signal: AbortSignal.timeout(opts.timeout || 10000) })
   return { status: r.status, body: await r.text() }
 })(globalThis.fetch)
-let side = null
-globalThis.AppSideService = (svc) => { side = svc }
-await import('../../watch-app/app-side/index.js')
-side.onInit()
+const { request: send, zml } = await import('./stack.mjs')
 
-// --- Bluetooth stand-in: hands the frame to the side service like ZML does.
+// --- lose the answers to the first commits: the Mac stored it, the watch never hears back
 let dropCommitReplies = 0
-const request = (frame) => new Promise((resolve, reject) => {
-  side.onRequest(frame, (err, data) => {
-    if (err) return reject(err)
-    const isCommit = Buffer.from(frame).toString('latin1').includes('"p":"/v1/commit"')
-    if (isCommit && dropCommitReplies > 0) {
+let commits = 0
+let chunks = 0
+const request = async (frame, opts) => {
+  const data = await send(frame, opts)
+  const text = Buffer.from(frame).toString('latin1')
+  if (text.includes('"p":"/v1/chunk"')) chunks++
+  if (text.includes('"p":"/v1/commit"')) {
+    commits++
+    if (dropCommitReplies > 0) {
       dropCommitReplies--
-      return reject({ code: 1, message: 'request timeout' }) // Mac stored it, watch never hears back
+      throw Object.assign(new Error('request timeout'), { code: 4 })
     }
-    resolve(data)
-  })
-})
+  }
+  return data
+}
 
 const { syncAll } = await import('../../watch-app/lib/sync.js')
 const { listPending } = await import('../../watch-app/lib/storage.js')
@@ -82,4 +83,19 @@ assert.equal(r.sent, 0)
 assert.match(r.error, /Mac not reachable/)
 assert.equal(listPending().length, 1)
 
-console.log(JSON.stringify({ ok: true, samples: samples.length, statusLines: log.length, lastErrors: r.error }))
+// 4) A long recording cut off mid-sync continues where it stopped, on the real server.
+fs.rmSync(path.join(data, 'tb', 'tb-1.opus'))
+const packet = Buffer.concat([Buffer.from([0, 0, 0, 42, 0, 0, 0, 0, 0x48, 9]), Buffer.alloc(40, 3)])
+const long = Buffer.concat(Array(5000).fill(packet)) // about 21 chunks
+fs.writeFileSync(path.join(data, 'tb', 'tb-1790000000000.opus'), long)
+const flaky = (frame, opts) => (Buffer.from(frame).toString('latin1').includes('"idx":18,')
+  ? Promise.reject(Object.assign(new Error('ble disconnect'), { code: 2 })) : request(frame, opts))
+r = await syncAll(flaky, status)
+assert.equal(r.error, 'Phone not connected')
+chunks = 0
+r = await syncAll(request, status)
+assert.deepEqual([r.sent, r.error, r.reason], [1, null, null])
+assert.equal(chunks, Math.ceil(long.length / 12288) - 16, 'only the missing chunks were sent again')
+
+console.log(JSON.stringify({ ok: true, zml, commits, samples: samples.length, statusLines: log.length }))
+process.exit(0)
