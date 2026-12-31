@@ -6,7 +6,9 @@ import path from 'node:path'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const MOCKS = {
   '@zos/fs': 'fs.mjs', '@zos/device': 'device.mjs', '@zos/timer': 'timer.mjs',
-  '@zeppos/zml/base-side': 'zml-side.mjs',
+  '@zos/sensor': 'sensor.mjs', '@zos/media': 'media.mjs', '@zos/ui': 'ui.mjs', '@zos/app': 'app.mjs',
+  '@zos/display': 'display.mjs', '@zos/interaction': 'interaction.mjs',
+  '@zeppos/zml/base-side': 'zml.mjs', '@zeppos/zml/base-app': 'zml.mjs', '@zeppos/zml/base-page': 'zml.mjs',
 }
 
 export async function resolve(spec, ctx, next) {
