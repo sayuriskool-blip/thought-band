@@ -1,4 +1,4 @@
-"""HTTP API on the Mac. Python standard library only.
+"""HTTP API. Python standard library only.
 
 Watch protocol (sent by the watch app, relayed unchanged by the phone Side Service):
   POST /v1/chunk   {rid, idx, total, data: base64}             -> {ok, rid, idx}
@@ -8,8 +8,14 @@ The watch deletes its copy only after /v1/commit returns ok with the same rid an
 Also:
   GET  /health                       no auth
   GET  /v1/status, /v1/entries       Bearer read token
+         /v1/entries                   newest first by recording time: since_ms=, limit=
+         /v1/entries?changed_after=N   everything added or updated after change N, oldest change first.
+                                       Start at 0, then pass the returned next_change while has_more.
   POST /upload                       DuDu-compatible single-request upload (fallback path)
   GET  /                             timeline viewer (HTTP Basic auth, password = read token)
+
+An optional second port ("upload_port") is meant to be the only one reachable from the internet.
+It serves /health, /v1/chunk and /v1/commit with the upload token, and 404 for everything else.
 """
 
 import base64
@@ -19,15 +25,29 @@ import hmac
 import html
 import json
 import logging
+import os
 import re
+import socket
+import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .store import Store, StoreError
+from .store import Store, StoreError, clean_local, day_of, is_disk_full
 
 log = logging.getLogger("thoughtband.server")
 MAX_BODY = 64 * 1024 * 1024
+UNAUTH_UPLOAD_BODY = 4 * 1024 * 1024  # DuDu sends its key inside the body; 60 s of Opus is far below this
+PUBLIC_MAX_BODY = 64 * 1024           # a watch chunk is 12 KB raw, 16 KB as base64
+PUBLIC_MAX_STAGED = 512 * 1024 * 1024
+HEADER_SECONDS = 15    # to send the request line and headers
+BODY_SECONDS = 120     # to send the body
+SOCKET_SECONDS = 30    # longest silence on a connection
+MAX_CONNECTIONS = 48
+BAD_TOKEN_DELAY = 1.0
+BAD_TOKEN_WAITERS = 8
 VERSION = "0.1.0"
 DUDU_NAME = re.compile(r"record_(\d{8})_(\d{6})")
 
@@ -37,15 +57,31 @@ class App:
     uploaded to Zepp by `zeus preview`), so it can only add recordings. Reading the
     journal needs the read token, which stays on the Mac and the iPhone."""
 
-    def __init__(self, store: Store, upload_token: str, read_token: str, worker=None):
+    def __init__(self, store: Store, upload_token: str, read_token: str, worker=None, upload_only: bool = False):
+        self.upload_only = upload_only
+        self._penalty = threading.BoundedSemaphore(BAD_TOKEN_WAITERS)
         self.store = store
         self.upload_token = upload_token
         self.read_token = read_token
         self.worker = worker
 
     def _valid(self, presented: str, scope: str) -> bool:
-        ok = [self.read_token] if scope == "read" else [self.upload_token, self.read_token]
-        return any(t and hmac.compare_digest(presented, t) for t in ok)
+        if self.upload_only:
+            ok = [self.upload_token] if scope == "upload" else []
+        else:
+            ok = [self.read_token] if scope == "read" else [self.upload_token, self.read_token]
+        # bytes, because compare_digest raises on non-ASCII text
+        got = presented.encode("utf-8", "surrogatepass")
+        return any(t and hmac.compare_digest(got, t.encode("utf-8")) for t in ok)
+
+    def slow_down(self) -> None:
+        """Called after a wrong token. Behind a tunnel every client has the same address, so nobody is
+        ever locked out: a wrong guess just waits, and a right token never does."""
+        if self._penalty.acquire(blocking=False):
+            try:
+                time.sleep(BAD_TOKEN_DELAY)
+            finally:
+                self._penalty.release()
 
     def authorized(self, handler: "Handler", scope: str, body: Optional[Dict[str, Any]] = None) -> bool:
         auth = handler.headers.get("Authorization", "")
@@ -69,10 +105,13 @@ class App:
 
 def make_handler(app: App):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "ThoughtBand/" + VERSION
+        server_version = "ThoughtBand"
+        sys_version = ""
+        timeout = SOCKET_SECONDS
 
         def log_message(self, fmt, *args):
-            log.info("%s %s", self.address_string(), fmt % args)
+            line = "%s %s" % (self.address_string(), fmt % args)
+            log.info("%s", "".join(c if c.isprintable() else "?" for c in line)[:500])
 
         def _send(self, code: int, obj: Any, ctype: str = "application/json") -> None:
             data = obj if isinstance(obj, bytes) else json.dumps(obj).encode("utf-8")
@@ -83,24 +122,83 @@ def make_handler(app: App):
             self.end_headers()
             self.wfile.write(data)
 
-        def _body(self) -> Dict[str, Any]:
-            n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0 or n > MAX_BODY:
+        def _length(self) -> int:
+            try:
+                return int(self.headers.get("Content-Length") or 0)
+            except ValueError:
                 raise StoreError("BAD_BODY_SIZE")
+
+        def _body(self, limit: int) -> Dict[str, Any]:
+            n = self._length()
+            if n <= 0 or n > limit:
+                raise StoreError("BAD_BODY_SIZE")
+            self.server.set_deadline(self.connection, BODY_SECONDS)
             raw = self.rfile.read(n)
+            self.server.set_deadline(self.connection, None)
+            if len(raw) != n:
+                raise ConnectionError("client stopped after %d of %d bytes" % (len(raw), n))
             try:
                 obj = json.loads(raw.decode("utf-8"))
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise StoreError("BAD_JSON")
             if not isinstance(obj, dict):
                 raise StoreError("BAD_JSON")
             return obj
 
+        def _refuse(self, code: int, error: str) -> None:
+            """Answer without using the body. A small body is read and dropped first, because closing
+            with unread data can reset the connection before the client sees the answer."""
+            try:
+                n = self._length()
+            except StoreError:
+                n = 0
+            if 0 < n <= PUBLIC_MAX_BODY:
+                self.server.set_deadline(self.connection, HEADER_SECONDS)
+                self.rfile.read(n)
+                self.server.set_deadline(self.connection, None)
+            if code == 401:
+                app.slow_down()
+            self._send(code, {"ok": False, "error": error})
+
+        def _guard(self, what) -> None:
+            """Never leave the client hanging without an answer."""
+            path = urlparse(self.path).path[:80]
+            try:
+                try:
+                    what()
+                except (ConnectionError, TimeoutError, socket.timeout):
+                    raise
+                except StoreError as e:
+                    log.warning("%s rejected: %s %s", ascii(path), e.code, e)
+                    status = {"RID_CONFLICT": 409, "STAGING_FULL": 507}.get(e.code, 400)
+                    self._send(status, {"ok": False, "error": e.code, "detail": str(e)})
+                except (binascii.Error, ValueError, TypeError, OverflowError) as e:
+                    self._send(400, {"ok": False, "error": "BAD_REQUEST", "detail": str(e)[:200]})
+                except Exception as e:
+                    log.exception("unhandled error on %s", ascii(path))
+                    full = is_disk_full(e)
+                    self._send(507 if full else 500, {"ok": False, "error": "DISK_FULL" if full else "SERVER_ERROR"})
+            except (ConnectionError, TimeoutError, socket.timeout) as e:
+                log.info("connection lost on %s: %s", ascii(path), e)
+                self.close_connection = True
+
         def do_GET(self):
+            self.server.set_deadline(self.connection, None)
+            self._guard(self._get)
+
+        def do_POST(self):
+            self.server.set_deadline(self.connection, None)
+            self._guard(self._post)
+
+        def _get(self):
             u = urlparse(self.path)
             if u.path == "/health":
                 return self._send(200, {"ok": True, "service": "thought-band", "version": VERSION})
+            if app.upload_only:
+                return self._send(404, {"ok": False, "error": "NOT_FOUND"})
             if not app.authorized(self, "read"):
+                if self.headers.get("Authorization"):
+                    app.slow_down()
                 if u.path == "/":
                     self.send_response(401)
                     self.send_header("WWW-Authenticate", 'Basic realm="Thought Band"')
@@ -111,48 +209,64 @@ def make_handler(app: App):
             if u.path == "/v1/status":
                 return self._send(200, {"ok": True, "counts": app.store.counts()})
             if u.path == "/v1/entries":
-                q = parse_qs(u.query)
-                since = int(q["since_ms"][0]) if "since_ms" in q else None
-                rows = app.store.list(since_ms=since)
-                return self._send(200, {"ok": True, "entries": [
-                    dict(app.store.entry_json(r), status=r["status"]) for r in rows]})
+                return self._send(200, entries(app.store, parse_qs(u.query)))
             if u.path == "/":
                 return self._send(200, render_timeline(app.store).encode("utf-8"),
                                   "text/html; charset=utf-8")
             return self._send(404, {"ok": False, "error": "NOT_FOUND"})
 
-        def do_POST(self):
+        def _post(self):
             path = urlparse(self.path).path
-            try:
-                body = self._body()
-                if not app.authorized(self, "upload", body):
-                    return self._send(401, {"ok": False, "error": "UNAUTHORIZED"})
-                if path == "/v1/chunk":
-                    data = base64.b64decode(body.get("data") or "", validate=True)
-                    res = app.store.put_chunk(body.get("rid"), body.get("idx"), body.get("total"), data)
-                    return self._send(200, res)
-                if path == "/v1/commit":
-                    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
-                    res = app.store.commit(body.get("rid"), int(body.get("total")), int(body.get("size")),
-                                           body.get("crc32"), meta, source=meta.get("source", "bip6"))
-                    log.info("committed %s (%d bytes, already=%s)", res["rid"], res["bytes"],
-                             res["already_committed"])
-                    app.kick()
-                    return self._send(200, res)
-                if path == "/upload":
-                    return self._send(200, dudu_upload(app, body))
-                return self._send(404, {"ok": False, "error": "NOT_FOUND"})
-            except StoreError as e:
-                log.warning("%s rejected: %s %s", path, e.code, e)
-                return self._send(400 if e.code != "RID_CONFLICT" else 409,
-                                  {"ok": False, "error": e.code, "detail": str(e)})
-            except (binascii.Error, ValueError, TypeError) as e:
-                return self._send(400, {"ok": False, "error": "BAD_REQUEST", "detail": str(e)})
-            except Exception as e:  # never leave the watch hanging without an answer
-                log.exception("unhandled error on %s", path)
-                return self._send(500, {"ok": False, "error": "SERVER_ERROR", "detail": str(e)[:200]})
+            if path not in ("/v1/chunk", "/v1/commit") and (app.upload_only or path != "/upload"):
+                return self._refuse(404, "NOT_FOUND")
+            # The token is checked before the body is read, except for DuDu, whose key is in the body.
+            by_header = app.authorized(self, "upload")
+            if not by_header and path != "/upload":
+                return self._refuse(401, "UNAUTHORIZED")
+            body = self._body(PUBLIC_MAX_BODY if app.upload_only else MAX_BODY if by_header else UNAUTH_UPLOAD_BODY)
+            if not by_header and not app.authorized(self, "upload", body):
+                app.slow_down()
+                return self._send(401, {"ok": False, "error": "UNAUTHORIZED"})
+            if path == "/upload":
+                return self._send(200, dudu_upload(app, body))
+            if path == "/v1/chunk":
+                data = base64.b64decode(body.get("data") or "", validate=True)
+                return self._send(200, app.store.put_chunk(
+                    body.get("rid"), body.get("idx"), body.get("total"), data,
+                    max_staged=PUBLIC_MAX_STAGED if app.upload_only else None))
+            meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+            res = app.store.commit(body.get("rid"), int(body.get("total")), int(body.get("size")),
+                                   body.get("crc32"), meta, source=meta.get("source") or "bip6")
+            log.info("committed %s (%d bytes, already=%s)", res["rid"], res["bytes"], res["already_committed"])
+            app.kick()
+            return self._send(200, res)
+
+    if app.upload_only:
+        def not_found(self):
+            self.server.set_deadline(self.connection, None)
+            self._guard(lambda: self._refuse(404, "NOT_FOUND"))
+        for method in ("HEAD", "PUT", "DELETE", "PATCH", "OPTIONS"):
+            setattr(Handler, "do_" + method, not_found)
 
     return Handler
+
+
+def entries(store: Store, q: Dict[str, list]) -> Dict[str, Any]:
+    def number(name: str) -> Optional[int]:
+        return int(q[name][0]) if name in q else None
+
+    limit = max(1, min(number("limit") or 500, 500))
+    after = number("changed_after")
+    if after is None:
+        rows = store.list(since_ms=number("since_ms"), limit=limit + 1)
+    else:
+        rows = store.changed_after(after, limit + 1)
+    more, rows = len(rows) > limit, rows[:limit]
+    out: Dict[str, Any] = {"ok": True, "has_more": more, "entries": [
+        dict(store.entry_json(r), status=r["status"], change=r["change_seq"]) for r in rows]}
+    if after is not None:
+        out["next_change"] = rows[-1]["change_seq"] if rows else after
+    return out
 
 
 def dudu_upload(app: App, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -180,16 +294,18 @@ def render_timeline(store: Store) -> str:
     rows = sorted(store.list(limit=1000), key=lambda r: r["started_utc_ms"] or 0)
     days: Dict[str, list] = {}
     for r in rows:
-        day = (r["local_start"] or r["received_at"])[:10]
+        day = day_of(r["local_start"], r["received_at"])
         days.setdefault(day, []).append(r)
     out = []
     for day in sorted(days, reverse=True):
         items = []
         for r in days[day]:
-            t = (r["local_start"] or "")[11:16]
+            t = (clean_local(r["local_start"]) or "")[11:16]
             dur = "%d:%02d" % divmod(int(r["duration_s"] or 0), 60)
             text = r["transcript"] if r["status"] == "transcribed" else "(%s%s)" % (
                 r["status"], ": " + r["last_error"] if r["last_error"] else "")
+            if r["status"] == "transcribed" and not (text or "").strip():
+                text = "(no speech detected)"
             items.append('<li><time>%s</time><span class="d">%s</span><p>%s</p></li>'
                          % (html.escape(t), dur, html.escape(text or "")))
         out.append("<section><h2>%s</h2><ol>%s</ol></section>" % (html.escape(day), "".join(items)))
@@ -213,9 +329,71 @@ p{margin:.2rem 0 0;white-space:pre-wrap}
 </style></head><body><h1>Thought Band</h1><small>%(counts)s</small>%(body)s</body></html>"""
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows, SO_REUSEADDR would let a second copy of the server share the port and steal requests.
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
+
+    def __init__(self, address: Tuple[str, int], handler):
+        self._lock = threading.Lock()
+        self._open: Dict[socket.socket, Optional[float]] = {}  # connection -> time by which it must have sent more
+        super().__init__(address, handler)
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def set_deadline(self, conn, seconds: Optional[float]) -> None:
+        with self._lock:
+            if conn in self._open:
+                self._open[conn] = time.monotonic() + seconds if seconds else None
+
+    def process_request(self, request, client_address):
+        with self._lock:
+            if len(self._open) >= MAX_CONNECTIONS:
+                # Drop the connection that has been stalling longest, so idle ones cannot keep the watch out.
+                waiting = [(t, c) for c, t in self._open.items() if t is not None]
+                victim = min(waiting, key=lambda x: x[0])[1] if waiting else None
+                if victim is not None:
+                    del self._open[victim]
+                    _cut(victim)
+                else:
+                    _cut(request)
+            self._open[request] = time.monotonic() + HEADER_SECONDS
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        with self._lock:
+            self._open.pop(request, None)
+        super().shutdown_request(request)
+
+    def service_actions(self):  # called by serve_forever at least twice a second
+        now = time.monotonic()
+        with self._lock:
+            for c in [c for c, t in self._open.items() if t is not None and t < now]:
+                self._open[c] = None
+                _cut(c)
+
+    def handle_error(self, request, client_address):
+        e = sys.exc_info()[1]
+        if isinstance(e, (ConnectionError, TimeoutError, socket.timeout)):
+            log.info("connection lost: %s", e)
+        else:
+            log.exception("error on a connection")
+
+
+def _cut(conn) -> None:
+    """Make a blocked read or write on this connection fail; its own thread then closes it."""
+    try:
+        conn.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def serve(store: Store, upload_token: str, read_token: str, host: str, port: int,
-          worker=None) -> ThreadingHTTPServer:
-    app = App(store, upload_token, read_token, worker)
-    httpd = ThreadingHTTPServer((host, port), make_handler(app))
-    httpd.daemon_threads = True
-    return httpd
+          worker=None, upload_only: bool = False) -> Server:
+    if upload_only and (len(upload_token or "") < 20 or upload_token == read_token):
+        raise ValueError("upload_port needs a long random token that differs from read_token")
+    return Server((host, port), make_handler(App(store, upload_token, read_token, worker, upload_only)))

@@ -156,6 +156,7 @@ class HttpTest(unittest.TestCase):
     def tearDown(self):
         groq.transcribe, groq.api_key = self._orig
         self.httpd.shutdown()
+        self.httpd.server_close()
         shutil.rmtree(self.dir)
 
     def post(self, path, obj, token=TOKEN):
