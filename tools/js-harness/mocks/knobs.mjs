@@ -6,6 +6,6 @@ export const knobs = {
   read: null, // (path) => throws to make a file unreadable
   query: [2], request: { returns: 2, callback: null },
   // recorder behaviour
-  createThrows: 0, startResult: true, startEvents: true, stopEvents: true, stopDelay: 100,
+  createThrows: 0, startThrows: 0, startResult: true, startEvents: true, stopEvents: true, stopDelay: 100,
   tail: 0, writesFile: true, status: true,
 }

@@ -2,12 +2,12 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import zlib from 'node:zlib'
-import { request, link, zml, phone, put, has, sample, wipe, file } from './stack.mjs'
+import { request, link, zml, phone, put, close, has, sample, wipe, file } from './stack.mjs'
 import { knobs } from './mocks/knobs.mjs'
 import * as secrets from './mocks/secrets.mjs'
 
 const { syncAll } = await import('../../watch-app/lib/sync.js')
-const { listPending, readMeta, writeEnd } = await import('../../watch-app/lib/storage.js')
+const { listPending, readMeta, writeEnd, QUIET_MS } = await import('../../watch-app/lib/storage.js')
 const { describeError, WATCH_TIMEOUT_MS, PHONE_BUDGET_MS } = await import('../../watch-app/lib/relay.js')
 
 // --- pretend Mac with the rules of server/thoughtband/store.py
@@ -162,6 +162,9 @@ await test('file that grows while being sent is not committed; next sync sends a
   assert.deepEqual([r.sent, r.left, mac.commits.length], [0, 1, 0])
   mac.hook = null
   r = await run()
+  assert.deepEqual([r.sent, r.waiting, r.error], [0, 1, null], 'grew after the STOP mark: wait again')
+  close('tb-1000')
+  r = await run()
   assert.equal(r.sent, 1)
   assert.equal(mac.stored['tb-1000'].length, 20300)
 })
@@ -173,6 +176,7 @@ await test('file that grows during the commit is not deleted', async () => {
   assert.equal(r.sent, 0)
   assert.equal(fs.statSync(file('tb-1000.opus')).size, 20300)
   mac.hook = null
+  close('tb-1000')
   // The Mac now holds a shorter version under the same name and says so: still nothing is lost.
   assert.match((await run()).reason, /RID_CONFLICT/)
   assert.ok(has('tb-1000.opus'))
@@ -204,6 +208,30 @@ await test('every confirmation of one recording is lost: kept, then recognised',
   net.special = null
   r = await run()
   assert.equal(r.sent, 1)
+})
+
+await test('deleted only if the answer names this recording and this many bytes', async () => {
+  const size = 5000
+  const wrong = [
+    { ok: true }, { ok: true, bytes: size }, { ok: true, rid: 'tb-1000' },
+    { ok: true, rid: 'tb-9999', bytes: size }, { ok: true, rid: 'tb-1000', bytes: size - 1 },
+    { ok: true, rid: 'tb-1000', bytes: String(size) }, { ok: true, rid: 'tb-1000', bytes: 0 },
+  ]
+  for (const reply of wrong) {
+    put('tb-1000', sample(size), meta('tb-1000'))
+    mac.hook = (p) => (p === '/v1/commit' ? say(200, reply) : null)
+    const r = await run()
+    assert.deepEqual([r.sent, r.left, r.reason], [0, 1, 'Mac: commit not confirmed'], JSON.stringify(reply))
+    assert.ok(has('tb-1000.opus') && has('tb-1000.json'), JSON.stringify(reply))
+  }
+})
+
+await test('unmarked recording waits, does not block others, then goes', async () => {
+  put('tb-1000', sample(5000), meta('tb-1000'), false)
+  put('tb-2000', sample(5000, 2), meta('tb-2000'))
+  const r = await run()
+  assert.deepEqual([r.sent, r.left, r.waiting, r.waitMs, r.error], [1, 1, 1, QUIET_MS, null])
+  assert.ok(has('tb-1000.opus'))
 })
 
 await test('login pages and proxy errors are not taken for the Mac', async () => {
@@ -276,6 +304,13 @@ if (zml === 'real') {
     assert.equal(r.error, 'Phone not connected')
     assert.ok(Date.now() - t < 500, 'waited ' + (Date.now() - t))
     assert.ok(has('tb-1000.opus'))
+  })
+  await test('real ZML: an answer after its time limit is ignored', async () => {
+    put('tb-1000', sample(100), meta('tb-1000'))
+    const held = []
+    link.toWatch = (b) => { if (held.length) return true; held.push(b); return false }
+    assert.equal((await run()).sent, 1)
+    link.deliver(held[0]) // would throw inside the Bluetooth callback
   })
   await test('real ZML: a Bluetooth packet lost on the way is retried', async () => {
     let lost = 0

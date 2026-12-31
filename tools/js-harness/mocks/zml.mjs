@@ -10,6 +10,7 @@ export const isReal = !process.env.HARNESS_SIMPLE_ZML && fs.existsSync(dist('zml
 // link.toPhone / link.toWatch: return false to lose that message. sendReturns: what ble.send gives back.
 export const link = { up: true, sendReturns: undefined, sidePort: 77, listeners: [], shakes: 0,
   toPhone: () => true, toWatch: () => true,
+  deliver: (b) => watchReceive(0, frame(4, b)),
   drop() { link.up = false; link.listeners.forEach((fn) => fn(false)) } }
 
 let watchReceive = null

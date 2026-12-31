@@ -18,6 +18,7 @@ export function create() {
     start() {
       if (knobs.startResult && knobs.writesFile) fs.writeFileSync(r.file, Buffer.alloc(1000, 7))
       if (knobs.startResult && knobs.status) r.status = 3
+      if (knobs.startThrows > 0) { knobs.startThrows--; throw new Error('late failure') }
       if (knobs.startEvents) setTimeout(() => on[1] && on[1](knobs.startResult), 50)
     },
     getStatus: () => r.status,

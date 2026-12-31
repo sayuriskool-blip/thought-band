@@ -19,11 +19,15 @@ const page = BasePage({})
 page.onInit && page.onInit()
 export const request = page.request.bind(page)
 
-export function put(rid, data, meta) {
+// Marked as finished by the recorder unless closed is false.
+export function put(rid, data, meta, closed = true) {
   fs.mkdirSync(real('tb'), { recursive: true })
   fs.writeFileSync(real('tb/' + rid + '.opus'), data)
   if (meta) fs.writeFileSync(real('tb/' + rid + '.json'), typeof meta === 'string' ? meta : JSON.stringify(meta))
+  if (closed) close(rid)
 }
+export const close = (rid) => fs.writeFileSync(real('tb/' + rid + '.closed.json'),
+  JSON.stringify({ size: fs.statSync(real('tb/' + rid + '.opus')).size }))
 export const has = (name) => fs.existsSync(real('tb/' + name))
 export const sample = (n, seed = 1) => {
   const b = Buffer.alloc(n)

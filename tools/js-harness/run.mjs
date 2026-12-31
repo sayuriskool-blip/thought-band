@@ -44,6 +44,10 @@ for (const f of samples) {
     { v: 1, rid, source: 'bip6', utcMs: t, local: '2026-12-12T15:05:00', tzMin: -480, endUtcMs: t + 5000 }))
   t += 3 * 3600 * 1000
 }
+// The recorder's STOP event leaves this mark.
+const close = (rid) => fs.writeFileSync(path.join(data, 'tb', rid + '.closed.json'),
+  JSON.stringify({ size: fs.statSync(path.join(data, 'tb', rid + '.opus')).size }))
+listPending().forEach(close)
 const log = []
 const status = (m) => log.push(m)
 
@@ -74,6 +78,7 @@ assert.ok(e.every((x) => x.tz_offset_min === -480))
 
 // 3) Mac unreachable: watch keeps new recordings and says why.
 fs.copyFileSync(path.join(process.env.HARNESS_SAMPLES, samples[0]), path.join(data, 'tb', 'tb-1.opus'))
+close('tb-1')
 const saved = process.env.HARNESS_URL
 const mod = await import('./mocks/secrets.mjs')
 mod.SERVER_URLS.splice(1, 1, 'http://127.0.0.1:9')
@@ -84,10 +89,12 @@ assert.match(r.error, /Mac not reachable/)
 assert.equal(listPending().length, 1)
 
 // 4) A long recording cut off mid-sync continues where it stopped, on the real server.
-fs.rmSync(path.join(data, 'tb', 'tb-1.opus'))
+fs.rmSync(path.join(data, 'tb'), { recursive: true })
+fs.mkdirSync(path.join(data, 'tb'))
 const packet = Buffer.concat([Buffer.from([0, 0, 0, 42, 0, 0, 0, 0, 0x48, 9]), Buffer.alloc(40, 3)])
 const long = Buffer.concat(Array(5000).fill(packet)) // about 21 chunks
 fs.writeFileSync(path.join(data, 'tb', 'tb-1790000000000.opus'), long)
+close('tb-1790000000000')
 const flaky = (frame, opts) => (Buffer.from(frame).toString('latin1').includes('"idx":18,')
   ? Promise.reject(Object.assign(new Error('ble disconnect'), { code: 2 })) : request(frame, opts))
 r = await syncAll(flaky, status)
