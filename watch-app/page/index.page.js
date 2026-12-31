@@ -13,7 +13,7 @@ import * as clock from '../lib/clock'
 import { openRecorder } from '../lib/recorder'
 import {
   ensureDir, recorderTarget, writeMeta, writeEnd, removeRecording, removeSidecars, listPending,
-  freeBytes, fileSize,
+  freeBytes, fileSize, listAll, markClosed, waitLeft,
 } from '../lib/storage'
 import { syncAll } from '../lib/sync'
 
@@ -31,7 +31,7 @@ const C = { bg: 0x000000, text: 0xffffff, dim: 0x8e8e93, red: 0xff3b30, redDown:
   blue: 0x0a84ff, blueDown: 0x0060c0, grey: 0x2c2c2e, greyDown: 0x48484a, green: 0x30d158 }
 
 // mode: 'idle' | 'starting' | 'recording' | 'finishing' | 'syncing'
-const s = { mode: 'idle', alive: false, take: null, ticker: null, permission: 0, startError: false, ui: {} }
+const s = { mode: 'idle', alive: false, take: null, ticker: null, permission: 0, startError: false, session: 0, ui: {} }
 
 function fmt(ms) {
   const t = Math.max(0, Math.floor(ms / 1000))
@@ -84,6 +84,7 @@ function begin() {
       callback: (r) => {
         if (!current() || (tried && !s.startError)) return
         if (r && r[0] === 0) {
+          s.permission++ // also cancels the "no answer" timer below
           say('No mic', 'Microphone permission denied')
           showIdle()
         } else {
@@ -125,7 +126,7 @@ function startRecording(attempt) {
     take.rec = openRecorder(recorderTarget(rid), {
       onStarted: () => confirm(take),
       onFailed: () => startFailed(take, 'recorder refused'),
-      onStopped: () => checkEnded(take),
+      onStopped: () => recorderStopped(take),
     })
   } catch (e) {
     startFailed(take, e)
@@ -139,6 +140,13 @@ function confirm(take) {
   if (take.confirmed || s.take !== take || s.mode !== 'recording') return
   take.confirmed = true
   setText(s.ui.status, '● Recording')
+}
+
+// STOP event. Can arrive long after the page has moved on, even to another recording.
+function recorderStopped(take) {
+  if (take.discard) { removeRecording(take.rid); return }
+  if (take.rec.ended()) markClosed(take.rid)
+  checkEnded(take)
 }
 
 // The watch itself ended the recording (a call, an alarm, storage...).
@@ -166,7 +174,8 @@ function startFailed(take, why) {
     // Right after launch the media service may not be ready yet.
     s.mode = 'starting'
     showBusy()
-    setTimeout(() => startRecording(take.attempt + 1), 400 * take.attempt)
+    const session = s.session
+    setTimeout(() => { if (session === s.session) startRecording(take.attempt + 1) }, 400 * take.attempt)
     return
   }
   s.mode = 'idle'
@@ -221,7 +230,9 @@ function finished(take, closed, note) {
     removeRecording(take.rid)
     say('Discarded', pendingLine())
   } else if (size > 0) {
-    say('Saved', closed ? (note || pendingLine()) : 'Saved, but the watch is still writing it')
+    if (closed && take.rec.ended()) markClosed(take.rid) // the last bytes can follow the event
+    const wait = waitLeft(take.rid)
+    say('Saved', wait ? 'Watch may still be writing. Sync in ' + minutes(wait) : note || pendingLine())
   } else {
     say('Not saved', size === 0 ? 'The recording is empty' : 'No recording file found')
   }
@@ -235,26 +246,36 @@ function sync(page) {
   setText(s.ui.big, 'Sync')
   showBusy()
   keepAwake(SYNC_AWAKE_MS)
-  syncAll(page.request.bind(page), (msg) => {
-    if (!s.alive) return
+  const session = s.session
+  const current = () => s.alive && session === s.session
+  const request = (frame, opts) => {
+    if (current()) return page.request(frame, opts)
+    return Promise.reject(Object.assign(new Error('App was closed'), { final: true }))
+  }
+  syncAll(request, (msg) => {
+    if (!current()) return
     keepAwake(SYNC_AWAKE_MS)
     setText(s.ui.status, msg)
   })
-    .then(showSyncResult)
-    .catch((e) => say('Error', String(e).slice(0, 60)))
+    .then((r) => { if (current()) showSyncResult(r) })
+    .catch((e) => { if (current()) say('Error', String(e).slice(0, 60)) })
     .then(() => {
+      if (!current()) return // a newer page owns the screen now
       s.mode = 'idle'
       allowSleep()
       showIdle()
     })
 }
 
+const minutes = (ms) => Math.max(1, Math.ceil(ms / 60000)) + ' min'
+
 function showSyncResult(r) {
   const problem = r.error || r.reason
-  const extra = r.empty ? ' · ' + r.empty + ' empty' : ''
-  if (r.oldPhonePart) {
-    say(problem ? 'Not sent' : 'Synced', 'Old phone part: reinstall the Zepp app (' + r.left + ' kept)')
-  } else if (problem) say(r.sent ? 'Partly' : 'Not sent', problem + ' (' + r.left + ' kept)' + extra)
+  const extra = (r.empty ? ' · ' + r.empty + ' empty' : '') + (r.oldPhonePart ? ' · old phone part' : '')
+  if (problem) say(r.sent ? 'Partly' : 'Not sent', problem + ' (' + r.left + ' kept)' + extra)
+  else if (r.waiting) {
+    say(r.sent ? 'Partly' : 'Not yet', r.waiting + ' may still be writing. Sync in ' + minutes(r.waitMs) + extra)
+  } else if (r.oldPhonePart) say('Synced', r.sent + ' sent · reinstall Zepp app (old phone part)')
   else if (r.sent) say('Synced', r.sent + ' sent · all safe on Mac' + extra)
   else say('Nothing', 'Nothing to sync' + extra)
 }
@@ -305,8 +326,19 @@ function buildScreen(page) {
   showBusy()
 }
 
+// Leaving the app (button, swipe, screen timeout) still saves the recording.
+function leave() {
+  s.alive = false
+  s.permission++
+  if (s.mode === 'recording') stopRecording(false)
+  // Left while a discard was waiting for the recorder: there may be no later chance.
+  else if (s.mode === 'finishing' && s.take && s.take.discard) removeRecording(s.take.rid)
+}
+
 Page(BasePage({
   build() {
+    leave()
+    s.session++
     Object.assign(s, { mode: 'idle', alive: true, take: null, ticker: null, ui: {} })
     try { buildScreen(this) } catch (e) { console.log('[tb] screen failed', e) }
 
@@ -323,16 +355,12 @@ Page(BasePage({
       })
     } catch (e) { console.log('[tb] onKey unavailable', e) }
 
+    listAll().forEach(waitLeft) // starts the wait for recordings a crash left behind
     begin()
   },
 
   onDestroy() {
-    // Leaving the app (button, swipe, screen timeout) still saves the recording.
-    s.alive = false
-    s.permission++
-    if (s.mode === 'recording') stopRecording(false)
-    // Left while a discard was waiting for the recorder: there will be no later chance.
-    else if (s.mode === 'finishing' && s.take && s.take.discard) removeRecording(s.take.rid)
+    leave()
     allowSleep()
     try { offKey() } catch (e) { /* ignore */ }
   },

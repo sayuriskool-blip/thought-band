@@ -4,7 +4,7 @@
 import { setTimeout } from '@zos/timer'
 import {
   listAll, fileSize, readMeta, readEnd, openForRead, readAt, close, removeRecording,
-  readProgress, writeProgress, clearProgress,
+  readProgress, writeProgress, clearProgress, waitLeft,
 } from './storage'
 import { crc32Update } from './crc32'
 import { relay, ping, describeError, EXPECTED_SIDE } from './relay'
@@ -151,12 +151,23 @@ async function uploadOne(request, rid, size, onProgress) {
 //   error     why the sync stopped early (connection trouble), or null
 //   rejected  recordings kept because of a problem of their own; `reason` is the first one
 //   empty     files without any audio: never sent, never deleted
+//   waiting   not sent because the watch may still be writing them; waitMs is how long yet
 //   oldPhonePart  the Zepp app is running an older relay than this build expects
 export async function syncAll(request, onStatus) {
   const rids = []
-  const out = { sent: 0, left: 0, error: null, rejected: 0, reason: null, empty: 0, oldPhonePart: false }
-  listAll().forEach((rid) => { if (fileSize(rid) === 0) out.empty++; else rids.push(rid) })
-  out.left = rids.length
+  const out = { sent: 0, left: 0, error: null, rejected: 0, reason: null, empty: 0,
+    waiting: 0, waitMs: 0, oldPhonePart: false }
+  listAll().forEach((rid) => {
+    if (fileSize(rid) === 0) { out.empty++; return }
+    out.left++
+    const wait = waitLeft(rid)
+    if (wait > 0) {
+      out.waiting++
+      out.waitMs = Math.max(out.waitMs, wait)
+    } else {
+      rids.push(rid)
+    }
+  })
   if (!rids.length) return out
   try {
     onStatus('Contacting phone…')

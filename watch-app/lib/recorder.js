@@ -9,6 +9,9 @@ const MIN_WAIT_MS = 750
 const NO_EVENT_WAIT_MS = 2000 // if this watch never sends STOP
 const MAX_WAIT_MS = 10000
 
+// Holding on to unfinished recorders keeps their STOP event coming after the page has moved on.
+const unfinished = []
+
 export function openRecorder(target, { onStarted, onFailed, onStopped }) {
   const rec = create(id.RECORDER)
   let stopped = false
@@ -29,22 +32,34 @@ export function openRecorder(target, { onStarted, onFailed, onStopped }) {
     else if (bad) onFailed()
     else if (ok) onStarted()
   })
-  listen('STOP', () => { stopped = true; if (live) onStopped() })
+  listen('STOP', () => {
+    stopped = true
+    const at = unfinished.indexOf(rec)
+    if (at >= 0) unfinished.splice(at, 1)
+    if (live) onStopped()
+  })
 
-  rec.setFormat(codec.OPUS, { target_file: target })
-  rec.start()
-  if (refused) throw new Error('recorder refused')
+  const stop = () => {
+    for (let i = 0; i < 2; i++) {
+      try { rec.stop(); return } catch (e) { console.log('[tb] recorder stop failed', e) }
+    }
+  }
+
+  try {
+    rec.setFormat(codec.OPUS, { target_file: target })
+    rec.start()
+    if (refused) throw new Error('recorder refused')
+  } catch (e) {
+    stop() // it may have started all the same, and nobody else could stop it
+    throw e
+  }
+  unfinished.push(rec)
   live = true
 
   return {
     isRecording,
+    stop,
     ended: () => stopped && !isRecording(),
-
-    stop() {
-      for (let i = 0; i < 2; i++) {
-        try { rec.stop(); return } catch (e) { console.log('[tb] recorder stop failed', e) }
-      }
-    },
 
     // Calls done(closed) once the file has stopped growing. closed is false when the recorder
     // still looks busy after MAX_WAIT_MS.
