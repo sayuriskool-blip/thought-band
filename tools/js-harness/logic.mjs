@@ -7,7 +7,7 @@ import { knobs } from './mocks/knobs.mjs'
 import * as secrets from './mocks/secrets.mjs'
 
 const { syncAll } = await import('../../watch-app/lib/sync.js')
-const { listPending, readMeta, writeEnd, QUIET_MS } = await import('../../watch-app/lib/storage.js')
+const { listPending, readMeta, writeEnd, QUIET_MS, waitLeft } = await import('../../watch-app/lib/storage.js')
 const { describeError, WATCH_TIMEOUT_MS, PHONE_BUDGET_MS } = await import('../../watch-app/lib/relay.js')
 
 // --- pretend Mac with the rules of server/thoughtband/store.py
@@ -232,6 +232,49 @@ await test('unmarked recording waits, does not block others, then goes', async (
   const r = await run()
   assert.deepEqual([r.sent, r.left, r.waiting, r.waitMs, r.error], [1, 1, 1, QUIET_MS, null])
   assert.ok(has('tb-1000.opus'))
+})
+
+await test('one size read fails, whichever it is: an unfinished file is still not sent', async () => {
+  for (let bad = 1; bad <= 5; bad++) {
+    put('tb-1000', sample(5000), meta('tb-1000'), false)
+    let looks = 0
+    knobs.stat = () => (++looks === bad ? undefined : null)
+    const r = await run()
+    assert.deepEqual([r.sent, r.left, mac.commits.length], [0, 1, 0], 'read ' + bad)
+    assert.ok(has('tb-1000.opus'))
+  }
+  knobs.stat = () => undefined
+  assert.equal(waitLeft('tb-1000'), QUIET_MS, 'unknown is never ready')
+  knobs.stat = null
+  close('tb-1000')
+  assert.equal((await run()).sent, 1, 'not stranded')
+})
+
+await test('grows while an earlier recording uploads: waits again, later ones still go', async () => {
+  for (const [i, rid] of ['tb-1000', 'tb-2000', 'tb-3000'].entries()) put(rid, sample(5000, i + 1), meta(rid))
+  mac.hook = (p, b) => { if (p === '/v1/commit' && b.rid === 'tb-1000') fs.appendFileSync(file('tb-2000.opus'), sample(300)); return null }
+  const r = await run()
+  assert.deepEqual([r.sent, r.left, r.reason], [2, 1, 'Still being saved, sync again'])
+  assert.equal(fs.statSync(file('tb-2000.opus')).size, 5300)
+  assert.ok(mac.commits.every((c) => c.rid !== 'tb-2000'))
+})
+
+await test('watch clock set back: the wait starts over instead of lasting for hours', async () => {
+  put('tb-4000', sample(100), meta('tb-4000'), false)
+  fs.writeFileSync(file('tb-4000.seen.json'), JSON.stringify({ size: 100, at: Date.now() + 3600000 }))
+  assert.equal(waitLeft('tb-4000'), QUIET_MS)
+  assert.ok(JSON.parse(fs.readFileSync(file('tb-4000.seen.json'))).at <= Date.now())
+})
+
+await test('commit answer without a clear ok never deletes', async () => {
+  for (const ok of [undefined, false]) {
+    put('tb-1000', sample(5000), meta('tb-1000'))
+    const odd = (f, o) => (Buffer.from(f).includes('"p":"/v1/commit"') // e.g. an older phone relay
+      ? Promise.resolve({ ok: true, status: 200, body: { ok, rid: 'tb-1000', bytes: 5000 } }) : request(f, o))
+    const r = await syncAll(odd, () => {})
+    assert.deepEqual([r.sent, r.reason], [0, 'Mac: commit not confirmed'])
+    assert.ok(has('tb-1000.opus'))
+  }
 })
 
 await test('login pages and proxy errors are not taken for the Mac', async () => {

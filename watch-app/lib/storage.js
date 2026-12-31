@@ -110,7 +110,8 @@ export function markClosed(rid) {
 // Milliseconds until this recording may be synced; 0 = now. Looking also starts the wait.
 export function waitLeft(rid) {
   const size = fileSize(rid)
-  if (size <= 0) return 0 // empty or unreadable: sync has its own rules for those
+  if (size === 0) return 0 // empty: nothing to wait for, and never sent
+  if (size < 0) return QUIET_MS // unknown is never ready
   const closed = recall(closedPath(rid))
   if (closed && closed.size === size) return 0
   const now = Date.now()

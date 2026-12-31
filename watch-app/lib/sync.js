@@ -158,8 +158,11 @@ export async function syncAll(request, onStatus) {
   const out = { sent: 0, left: 0, error: null, rejected: 0, reason: null, empty: 0,
     waiting: 0, waitMs: 0, oldPhonePart: false }
   listAll().forEach((rid) => {
-    if (fileSize(rid) === 0) { out.empty++; return }
+    const size = fileSize(rid)
+    if (size === 0) { out.empty++; return }
     out.left++
+    // Size unknown right now: decided when its turn comes, so it is reported if still unreadable.
+    if (size < 0) { rids.push(rid); return }
     const wait = waitLeft(rid)
     if (wait > 0) {
       out.waiting++
@@ -185,6 +188,8 @@ export async function syncAll(request, onStatus) {
     try {
       const size = fileSize(rids[i])
       if (size <= 0) throw unreadable()
+      // Ask again: it may have grown, or been unreadable, since the check above.
+      if (waitLeft(rids[i]) > 0) throw failure('Still being saved, sync again', 'file', 'CHANGED')
       await uploadOne(request, rids[i], size, (pct) => onStatus(label + '  ' + pct + '%'))
       out.sent++
       out.left--
