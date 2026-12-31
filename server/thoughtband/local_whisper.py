@@ -6,7 +6,7 @@ child needs the large optional packages. It starts when there is something to tr
 local_idle_s without work.
 
 config.json: local_model (folder), local_python, local_device, local_compute_type, local_idle_s,
-local_min_free_mb. The defaults match tools/setup_local_transcriber.ps1.
+local_min_free_mb, local_max_memory_mb (ordinary memory; Windows only). The defaults match tools/setup_local_transcriber.ps1.
 """
 
 import json
@@ -27,6 +27,7 @@ HOME = os.path.join(os.path.expanduser("~"), ".thoughtband")
 CHILD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whisper_child.py")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BUSY_RETRY_S = 120
+TIME_LIMIT_S = 1200
 
 
 def default_python() -> str:
@@ -45,22 +46,34 @@ def free_gpu_mb() -> Optional[int]:
 
 
 class LocalWhisper:
-    def __init__(self, config: Dict[str, Any], log_dir: str):
+    def __init__(self, config: Dict[str, Any], data_dir: str):
         self.python = config.get("local_python") or default_python()
         self.model = os.path.expanduser(config.get("local_model") or os.path.join(HOME, "models", "large-v3"))
         self.name = "faster-whisper/" + os.path.basename(os.path.normpath(self.model))
         self.device = config.get("local_device") or "cuda"
         self.compute_type = config.get("local_compute_type") or "float16"
         self.idle_s = float(config.get("local_idle_s", 60))
+        self.max_memory_mb = int(config.get("local_max_memory_mb", 12000))
         self.min_free_mb = int(config.get("local_min_free_mb", 6000))
-        self.log_dir = log_dir
+        self.log_dir = os.path.join(data_dir, "logs")
+        self.tmp_dir = os.path.join(data_dir, "tmp")  # private, unlike the system's temporary folder
         self._child: Optional[subprocess.Popen] = None
         self._answers: "queue.Queue[Optional[str]]" = queue.Queue()
         self._last_used = 0.0
 
+    def clean(self) -> None:
+        """Remove audio copies left by a crash. Only for the one running server."""
+        if os.path.isdir(self.tmp_dir):
+            for n in os.listdir(self.tmp_dir):
+                try:
+                    os.remove(os.path.join(self.tmp_dir, n))
+                except OSError as e:
+                    log.warning("could not remove the temporary file %s: %s", n, e)
+
     def transcribe(self, ogg: bytes, language: Optional[str] = None, prompt: Optional[str] = None) -> Dict[str, Any]:
         self._start()
-        fd, path = tempfile.mkstemp(suffix=".ogg", prefix="thoughtband-")
+        os.makedirs(self.tmp_dir, exist_ok=True)
+        fd, path = tempfile.mkstemp(suffix=".ogg", dir=self.tmp_dir)
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(ogg)
@@ -70,8 +83,8 @@ class LocalWhisper:
             except (OSError, ValueError, AttributeError):
                 self.close()
                 raise TranscriptionError("LOCAL: the transcriber stopped")
-            # A 30 minute recording takes two to three minutes on a free RTX 4090; allow for a busy one.
-            result = self._answer(1800).get("result")
+            # 28 minutes of speech takes two to three minutes on a free RTX 4090; allow for a busy one.
+            result = self._answer(TIME_LIMIT_S).get("result")
         finally:
             try:
                 os.remove(path)
@@ -103,7 +116,7 @@ class LocalWhisper:
             with open(os.path.join(self.log_dir, "local-transcriber.log"), "wb") as err:  # latest run only
                 self._child = subprocess.Popen(
                     [self.python, CHILD, "--model", self.model, "--device", self.device,
-                     "--compute-type", self.compute_type],
+                     "--compute-type", self.compute_type, "--memory-mb", str(self.max_memory_mb)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, encoding="utf-8", env=env,
                     creationflags=NO_WINDOW)
         except OSError as e:
@@ -128,8 +141,9 @@ class LocalWhisper:
         self.close()  # also frees whatever it had allocated
         if obj.get("oom"):
             raise TranscriptionError("LOCAL: GPU out of memory; waiting", pause=BUSY_RETRY_S, count_attempt=False)
-        raise TranscriptionError("LOCAL: %s" % (obj.get("error") or "the transcriber stopped or hung, "
-                                                "see logs/local-transcriber.log"))
+        # Possibly this recording's fault, so with growing pauses, up to 6 hours.
+        raise TranscriptionError("LOCAL: %s" % (obj.get("error") or "the transcriber stopped or took too long, "
+                                                "see logs/local-transcriber.log"), retryable=False)
 
     def close_if_idle(self) -> None:
         if self._child and time.time() - self._last_used >= self.idle_s:

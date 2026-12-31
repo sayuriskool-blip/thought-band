@@ -1,8 +1,8 @@
 """The Groq key on Windows: a file only this user can open, encrypted with Windows' own DPAPI.
 
-It uses the machine's key rather than the user's sign-in key, because the server starts with the PC,
-when nobody has signed in and user-level secrets (Credential Manager included) are locked. The file is
-useless on another computer; on this one the file permissions protect it. It lives in the data folder,
+The encryption is tied to the Windows account, so the file is useless to other accounts and on other
+computers, and the server can read it only while that account is signed in (which is when it runs).
+It lives in the data folder,
 outside journal/, so it is never part of the optional git copy.
 """
 
@@ -11,7 +11,7 @@ import os
 import subprocess
 from typing import Optional
 
-LOCAL_MACHINE, UI_FORBIDDEN = 0x4, 0x1
+UI_FORBIDDEN = 0x1
 
 
 class _Blob(ctypes.Structure):
@@ -24,7 +24,7 @@ def _crypt(name: str, data: bytes) -> bytes:
     fn.restype = ctypes.c_int
     buf = ctypes.create_string_buffer(data, len(data))
     src, out = _Blob(len(data), ctypes.cast(buf, ctypes.c_void_p)), _Blob()
-    if not fn(ctypes.byref(src), None, None, None, None, LOCAL_MACHINE | UI_FORBIDDEN, ctypes.byref(out)):
+    if not fn(ctypes.byref(src), None, None, None, None, UI_FORBIDDEN, ctypes.byref(out)):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         return ctypes.string_at(out.data, out.size)

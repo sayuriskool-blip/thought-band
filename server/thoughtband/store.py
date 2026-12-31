@@ -30,7 +30,7 @@ import threading
 import time
 import uuid
 import zlib
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from . import zepp_opus
 
@@ -47,9 +47,17 @@ RID_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,78}[A-Za-z0-9_-])?")
 RESERVED_RE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?", re.I)
 LOCAL_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
                       r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?")
+TMP_RE = re.compile(r"\.[0-9a-f]{8}\.tmp$")
 MAX_CHUNKS = 100000
 # Refuse uploads before the disk is completely full: SQLite and the logs need room too.
 MIN_FREE_BYTES = 200 * 1024 * 1024
+# The watch stops at 30 minutes, about 5 to 15 MB. Larger files are refused; longer ones are kept, but
+# never decoded, because decoding takes memory in proportion to the length.
+MAX_RECORDING_BYTES = 64 * 1024 * 1024
+MAX_RECORDING_SECONDS = 60 * 60
+TOO_LONG = "longer than %d minutes; kept, not transcribed" % (MAX_RECORDING_SECONDS // 60)
+STAGING_DAYS = 7  # an upload nobody continued; the watch still has the file and sends it again
+BLOCK = 4096  # a small file takes at least this much disk
 CONFLICT = "conflict"  # marker file in incoming/<rid>/, see Store.commit
 EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
 
@@ -230,6 +238,14 @@ def clean_times(meta: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[int], Op
     return meta, started, ended, tz, local or local_iso(started, tz)
 
 
+class Limits(NamedTuple):
+    """What the internet-facing port may use."""
+    staged: int
+    daily_bytes: int      # in any 24 hours; every recording counts as at least 1 MB
+    daily_seconds: float
+    total_bytes: int      # all recordings together
+
+
 class Store:
     def __init__(self, data_dir: str):
         self.data_dir = data_dir = os.path.abspath(data_dir)
@@ -240,6 +256,8 @@ class Store:
             _make_dirs(d)
         self.db_path = os.path.join(data_dir, "thoughtband.sqlite3")
         self._lock = threading.RLock()
+        self._staged: Optional[Dict[str, List[float]]] = None  # rid -> [bytes, time of last chunk]
+        self._expire_at = 0.0
         with self._conn() as c:
             c.executescript(SCHEMA)
             if "change_seq" not in [r["name"] for r in c.execute("PRAGMA table_info(recordings)")]:
@@ -292,7 +310,7 @@ class Store:
         return dict(row) if row else None
 
     def put_chunk(self, rid: str, idx: int, total: int, data: bytes,
-                  max_staged: Optional[int] = None) -> Dict[str, Any]:
+                  limits: Optional[Limits] = None) -> Dict[str, Any]:
         self._check_rid(rid)
         if not (isinstance(idx, int) and isinstance(total, int) and 0 <= idx < total <= MAX_CHUNKS):
             raise StoreError("BAD_CHUNK_INDEX")
@@ -303,15 +321,28 @@ class Store:
                 # Already committed: the watch is re-sending after a lost ack.
                 return {"ok": True, "rid": rid, "idx": idx, "already_committed": True}
             self._check_space()
-            if max_staged is not None and self._staged_bytes() + len(data) > max_staged:
-                raise StoreError("STAGING_FULL")
+            path = os.path.join(d, "%06d.part" % idx)
+            try:
+                replaced = max(BLOCK, os.path.getsize(path))
+            except OSError:
+                replaced = 0
+            staging = self._staging()
+            mine = staging.get(rid, [BLOCK, 0])[0] - replaced + max(BLOCK, len(data))
+            if mine > MAX_RECORDING_BYTES + BLOCK:
+                raise StoreError("TOO_LARGE")
+            if limits:
+                self._check_quota(limits, 0, 0)
+                self._make_room(rid, mine, limits.staged)
             _make_dirs(d)
-            _fsync_write(os.path.join(d, "%06d.part" % idx), data)
+            staging[rid] = [mine, time.time()]
+            _fsync_write(path, data)
         return {"ok": True, "rid": rid, "idx": idx}
 
     def commit(self, rid: str, total: int, size: int, crc32: Optional[int],
-               meta: Dict[str, Any], source: str = "watch") -> Dict[str, Any]:
+               meta: Dict[str, Any], source: str = "watch", limits: Optional[Limits] = None) -> Dict[str, Any]:
         self._check_rid(rid)
+        if size > MAX_RECORDING_BYTES:
+            raise StoreError("TOO_LARGE")
         if size == 0:
             # The watch reports 0 when it cannot read a file, so never confirm (= delete) that.
             raise StoreError("EMPTY_AUDIO")
@@ -329,7 +360,7 @@ class Store:
                     continue
                 intact = intact or row["rid"] == rid
                 if len(stored) == size and (crc32 is None or zlib.crc32(stored) == crc32):
-                    shutil.rmtree(d, ignore_errors=True)
+                    self._drop_staged(rid)
                     return self._ack(row, already=True, rid=rid)
             try:
                 data = self._assemble(d, total, size, crc32)
@@ -340,27 +371,86 @@ class Store:
                 # were skipped as "already committed"; the marker makes the next sync's chunks count.
                 _make_dirs(d)
                 _fsync_write(os.path.join(d, CONFLICT), b"")
+                self._staging().setdefault(rid, [2 * BLOCK, time.time()])
                 raise StoreError("RID_CONFLICT", "rid stored with different audio; sync again to keep both")
             sha = hashlib.sha256(data).hexdigest()
-            if existing and not intact and existing["sha256"] == sha:
-                log.warning("restored missing or damaged audio of %s", rid)
-                path = self._inside(self.audio, _rel(existing))
-                _make_dirs(os.path.dirname(path))
-                _fsync_write(path, data)
-                row = existing
-                self.retry_if_untranscribed(rid)
+            same = [v for v in self._versions(rid) if v["sha256"] == sha] if existing else []
+            if same:  # known, but its file was missing or damaged
+                row = same[0]
+                self._restore(row, data)
             else:
+                if limits:
+                    try:
+                        seconds, _, too_long = zepp_opus.measure(data, MAX_RECORDING_SECONDS)
+                    except zepp_opus.ZeppOpusError:
+                        seconds, too_long = 0, False
+                    self._check_quota(limits, size, 0 if too_long else seconds)
                 row = self._store_recording("%s-%s" % (rid, sha[:8]) if existing else rid, data, meta, source)
-            shutil.rmtree(d, ignore_errors=True)
+            self._drop_staged(rid)
             return self._ack(row, already=False, rid=rid)
 
-    def _staged_bytes(self) -> int:
-        """Size of all uncommitted chunks, counting at least one disk block for each."""
-        total = 0
-        for folder in os.scandir(self.incoming):
-            if folder.is_dir():
-                total += 4096 + sum(max(4096, f.stat().st_size) for f in os.scandir(folder.path))
-        return total
+    def _restore(self, row: Dict[str, Any], data: bytes) -> None:
+        log.warning("restored missing or damaged audio of %s", row["rid"])
+        path = self._inside(self.audio, _rel(row))
+        _make_dirs(os.path.dirname(path))
+        _fsync_write(path, data)
+        self.retry_if_untranscribed(row["rid"])
+
+    # ---------- unfinished uploads and limits (call with the lock held) ----------
+
+    def _staging(self) -> Dict[str, List[float]]:
+        if self._staged is None:
+            self._staged = {}
+            for folder in os.scandir(self.incoming):
+                if folder.is_dir():
+                    files = [f.stat() for f in os.scandir(folder.path)]
+                    self._staged[folder.name] = [BLOCK + sum(max(BLOCK, f.st_size) for f in files),
+                                                 max([f.st_mtime for f in files] or [folder.stat().st_mtime])]
+        return self._staged
+
+    def _drop_staged(self, rid: str) -> None:
+        shutil.rmtree(self._inside(self.incoming, rid), ignore_errors=True)
+        self._staging().pop(rid, None)
+
+    def _make_room(self, rid: str, size: float, limit: int) -> None:
+        """Make room by dropping the uploads that have been quiet longest. One in progress gets a chunk every
+        few seconds, so it goes last; and even then the watch still has the file and sends it again."""
+        staging = self._staging()
+        used = sum(v[0] for k, v in staging.items() if k != rid) + size
+        for victim in sorted((k for k in staging if k != rid), key=lambda k: staging[k][1]):
+            if used <= limit:
+                break
+            used -= staging[victim][0]
+            self._drop_staged(victim)
+            log.warning("staging full: dropped the unfinished upload %s", victim)
+        if used > limit:
+            raise StoreError("STAGING_FULL")
+
+    def expire_staging(self) -> None:
+        """Drop unfinished uploads that nobody continued for STAGING_DAYS. Looks at most once an hour."""
+        now = time.time()
+        with self._lock:
+            if now < self._expire_at:
+                return
+            self._expire_at = now + 3600
+            for rid in [k for k, v in self._staging().items() if v[1] < now - STAGING_DAYS * 86400]:
+                self._drop_staged(rid)
+                log.warning("dropped the unfinished upload %s: nothing arrived for %d days", rid, STAGING_DAYS)
+
+    def _check_quota(self, limits: Limits, size: int, seconds: float) -> None:
+        since = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=1)).replace(microsecond=0).isoformat()
+        with self._conn() as c:
+            total = c.execute("SELECT COALESCE(SUM(bytes), 0) FROM recordings").fetchone()[0]
+            day_bytes, day_seconds = c.execute(
+                """SELECT COALESCE(SUM(MAX(bytes, 1048576)), 0),
+                   COALESCE(SUM(CASE WHEN status='too_long' THEN 0 ELSE duration_s END), 0)
+                   FROM recordings WHERE received_at >= ?""", (since,)).fetchone()
+        if total + size >= limits.total_bytes:
+            raise StoreError("STORAGE_LIMIT", "all recordings together have reached upload_total_mb")
+        if day_bytes + max(size, 1048576 if size else 0) > limits.daily_bytes or \
+                day_seconds + seconds > limits.daily_seconds:
+            raise StoreError("DAILY_LIMIT", "more arrived in 24 hours than upload_daily_mb or upload_daily_hours "
+                                            "allows; if that was not you, run tb.py new-upload-token")
 
     def _assemble(self, d: str, total: int, size: int, crc32: Optional[int]) -> bytes:
         try:
@@ -412,10 +502,7 @@ class Store:
             for row in self._versions(rid):
                 if row["sha256"] == sha:
                     if self._verified(row) is None:
-                        path = self._inside(self.audio, _rel(row))
-                        _make_dirs(os.path.dirname(path))
-                        _fsync_write(path, data)
-                        self.retry_if_untranscribed(row["rid"])
+                        self._restore(row, data)
                     return self._ack(row, already=True)
             self._check_space()
             if self.get(rid):
@@ -451,12 +538,11 @@ class Store:
         source = source[:40] if isinstance(source, str) and source else "unknown"
         meta, started, ended, tz, local_start = clean_times(meta)
         try:
-            packets, trailing = zepp_opus.parse_packets(data)
-            duration = zepp_opus.duration_seconds(packets)
+            duration, trailing, too_long = zepp_opus.measure(data, MAX_RECORDING_SECONDS)
             if trailing:
                 meta = dict(meta, droppedTrailingBytes=trailing)
         except zepp_opus.ZeppOpusError as e:
-            duration = None
+            duration, too_long = None, False
             meta = dict(meta, parseError=str(e))
         dup = None
         with self._conn() as c:
@@ -466,17 +552,17 @@ class Store:
             if r["status"] == "transcribed" or self._verified(r) is not None:
                 dup = r["rid"]
                 break
-        status = "duplicate" if dup else ("received" if duration else "unparseable")
+        status = "duplicate" if dup else "too_long" if too_long else "received" if duration else "unparseable"
         if dup:
             meta = dict(meta, duplicateOf=dup)
         try:
             with self._conn() as c:
                 c.execute(
                     """INSERT INTO recordings (rid, source, started_utc_ms, ended_utc_ms, tz_offset_min,
-                       local_start, duration_s, bytes, sha256, raw_path, received_at, meta_json, status, change_seq)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,""" + NEXT_SEQ + ")",
+                       local_start, duration_s, bytes, sha256, raw_path, received_at, meta_json, status, last_error, change_seq)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,""" + NEXT_SEQ + ")",
                     (rid, source, started, ended, tz, local_start, duration, len(data), sha, rel,
-                     received_at, json.dumps(meta, sort_keys=True), status))
+                     received_at, json.dumps(meta, sort_keys=True), status, TOO_LONG if status == "too_long" else None))
         except sqlite3.IntegrityError:  # another process (tb.py import) stored the same recording
             row = self.get(rid)
             if not row or row["sha256"] != sha:
@@ -496,7 +582,9 @@ class Store:
             for folder, _, names in os.walk(self.audio):
                 for n in sorted(names):
                     rel = os.path.relpath(os.path.join(folder, n), self.audio)
-                    if n.endswith(".zopus") and os.path.normcase(rel) not in known:
+                    if TMP_RE.search(n):  # a write cut off by a crash
+                        os.remove(os.path.join(folder, n))
+                    elif n.endswith(".zopus") and os.path.normcase(rel) not in known:
                         try:
                             out["adopted"] += self._adopt(rel)
                         except Exception as e:  # one bad file must not stop the server from starting
@@ -513,7 +601,8 @@ class Store:
             for rid in os.listdir(self.incoming):
                 if rid in rows and not os.path.exists(os.path.join(self.incoming, rid, CONFLICT)) \
                         and self._verified(rows[rid]) is not None:
-                    shutil.rmtree(self._inside(self.incoming, rid), ignore_errors=True)
+                    self._drop_staged(rid)
+        self.expire_staging()
         return out
 
     def _adopt(self, rel: str) -> int:
@@ -528,7 +617,7 @@ class Store:
             pass  # stored by version 0.1
         name = os.path.basename(rel)[:-len(".zopus")]
         rid = str(info.get("rid") or name)
-        self._check_rid(rid)
+        self._check_rid(rid[:-9] if re.fullmatch(r".{72,80}-[0-9a-f]{8}", rid) else rid)  # a conflict's second version
         existing = self.get(rid)
         if existing:
             sha = hashlib.sha256(data).hexdigest()
@@ -552,12 +641,13 @@ class Store:
 
     # There is no "processing" state: a row stays 'received' or 'failed' until the transcript is saved,
     # so a crash at any point just means it is tried again. Failures never stop being retried.
+    # Order: by arrival, never by the date a recording claims; ones that failed before come after new ones.
 
     def due_for_transcription(self, limit: int = 5) -> List[Dict[str, Any]]:
         with self._conn() as c:
             rows = c.execute(
                 """SELECT * FROM recordings WHERE status IN ('received','failed')
-                   AND next_attempt_at <= ? ORDER BY started_utc_ms LIMIT ?""",
+                   AND next_attempt_at <= ? ORDER BY attempts > 0, received_at, rowid LIMIT ?""",
                 (time.time(), limit)).fetchall()
         return [dict(r) for r in rows]
 
@@ -580,6 +670,11 @@ class Store:
             c.execute(
                 """UPDATE recordings SET status='failed', attempts=?, next_attempt_at=?, last_error=?,
                    change_seq=""" + NEXT_SEQ + " WHERE rid=?", (attempts, time.time() + delay, error[:2000], rid))
+
+    def mark_too_long(self, rid: str) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE recordings SET status='too_long', last_error=?, change_seq=" + NEXT_SEQ
+                      + " WHERE rid=?", (TOO_LONG, rid))
 
     def retry(self, rid: str) -> bool:
         with self._conn() as c:
@@ -665,6 +760,8 @@ class Store:
             dropped = json.loads(row["meta_json"] or "{}").get("droppedTrailingBytes") or 0
         except ValueError:
             dropped = 0
+        if raw.get("untranscribed"):
+            out["speech_without_text"] = raw["untranscribed"]
         if dropped > 4000:  # more than one cut-off last frame
             out["unreadable_audio_bytes"] = dropped
         return out

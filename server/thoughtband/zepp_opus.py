@@ -71,6 +71,31 @@ def parse_packets(data: bytes, strict: bool = False) -> Tuple[List[bytes], int]:
     return packets, trailing
 
 
+def measure(data: bytes, max_seconds: float) -> Tuple[float, int, bool]:
+    """(seconds, trailing bytes, too long?) without decoding and without keeping the packets.
+
+    A few bytes can claim a tenth of a second, so size says little about how much memory decoding
+    needs. Stops at the limit, where the seconds are then only "at least"."""
+    limit = max_seconds * OGG_RATE
+    max_packets = max_seconds * 400  # 2.5 ms, the shortest there is; also bounds frames claiming 0 ms
+    off = end = samples = count = 0
+    n = len(data)
+    while off + 8 <= n:
+        size = struct.unpack_from(">I", data, off)[0]
+        if size > 1275 * 3 or off + 8 + size > n:
+            break
+        if size:
+            samples += samples_per_packet(data[off + 8: off + 10] if size > 1 else data[off + 8: off + 9])
+            count += 1
+            end = off + 8 + size
+            if samples > limit or count > max_packets:
+                return samples / OGG_RATE, 0, True
+        off += 8 + size
+    if not count:
+        raise ZeppOpusError("no Zepp Opus packets found")
+    return samples / OGG_RATE, n - end, False
+
+
 def samples_per_packet(packet: bytes) -> int:
     """Samples at 48 kHz in one Opus packet (RFC 6716 section 3.1)."""
     toc = packet[0]

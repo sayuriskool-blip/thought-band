@@ -8,6 +8,8 @@
   tb.py retry RID          re-queue a failed transcription
   tb.py token              print the upload-only token (built into the watch app)
   tb.py read-token         print the read token (timeline viewer / iPhone app)
+  tb.py new-upload-token   replace the upload token, e.g. if someone else may have it. The old one stops
+                           working within seconds; then run tools/configure_watch.py and rebuild the watch app
   tb.py set-key            Windows: store the Groq key, encrypted (on a Mac use the Keychain, see README)
 
 --data-dir DIR before the command replaces the TB_DATA_DIR environment variable.
@@ -15,6 +17,8 @@
 config.json settings beyond the obvious:
   upload_port   second port for the internet (e.g. through a tunnel): upload only, the journal is not
                 reachable there. 0 = off. upload_host defaults to 127.0.0.1.
+  upload_daily_mb, upload_daily_hours, upload_total_mb
+                limits of that port (1024, 12, 51200). Beyond them it refuses, and the watch keeps its files.
   transcriber   "groq" (default) or "local" (faster-whisper on this computer's GPU,
                 see tools/setup_local_transcriber.ps1)
 """
@@ -30,11 +34,12 @@ import secrets
 import signal
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from thoughtband.store import Store, _fsync_write  # noqa: E402
-from thoughtband.server import serve  # noqa: E402
+from thoughtband.server import PUBLIC_LIMITS, serve  # noqa: E402
 from thoughtband.worker import Worker  # noqa: E402
 from thoughtband import groq  # noqa: E402
 
@@ -47,6 +52,9 @@ DEFAULTS = {
     "publish_delay_s": 20,
     "upload_port": 0,
     "upload_host": "127.0.0.1",
+    "upload_daily_mb": 1024,
+    "upload_daily_hours": 12,
+    "upload_total_mb": 51200,
     "transcriber": "groq",
 }
 
@@ -107,8 +115,11 @@ def _serve(cfg: dict) -> None:
     # Take the ports first: if another copy is running, this one must stop before touching anything.
     servers = [serve(store, cfg["token"], cfg["read_token"], cfg["host"], int(cfg["port"]), worker)]
     if int(cfg.get("upload_port") or 0):
+        limits = PUBLIC_LIMITS._replace(daily_bytes=int(cfg["upload_daily_mb"] * 2 ** 20),
+                                        daily_seconds=cfg["upload_daily_hours"] * 3600,
+                                        total_bytes=int(cfg["upload_total_mb"] * 2 ** 20))
         servers.append(serve(store, cfg["token"], cfg["read_token"], cfg["upload_host"], int(cfg["upload_port"]),
-                             worker, upload_only=True))
+                             worker, upload_only=True, limits=limits))
     found = store.reconcile()
     if any(found.values()):
         logging.warning("startup check: %(adopted)d recordings re-indexed, %(missing)d with missing audio", found)
@@ -125,6 +136,8 @@ def _serve(cfg: dict) -> None:
     signal.signal(signal.SIGTERM, stop)
     if hasattr(signal, "SIGBREAK"):  # Windows
         signal.signal(signal.SIGBREAK, stop)
+    threading.Thread(target=_follow_token, args=(cfg["token"], cfg["read_token"], [h.app for h in servers]),
+                     daemon=True).start()
     for h in servers[1:]:
         threading.Thread(target=h.serve_forever, daemon=True).start()
     try:
@@ -136,6 +149,32 @@ def _serve(cfg: dict) -> None:
         h.server_close()
     worker.join(5)
     logging.info("stopped")
+
+
+def _follow_token(token: str, read_token: str, apps: list) -> None:
+    """Use a replaced upload token without a restart, so a leaked one stops working at once."""
+    while True:
+        time.sleep(3)
+        try:
+            new = load_config().get("token")
+        except (OSError, ValueError, SystemExit):
+            continue
+        if isinstance(new, str) and new != token and len(new) >= 20 and new != read_token:
+            token = new
+            for app in apps:
+                app.upload_token = new
+            logging.warning("the upload token was replaced; the old one no longer works")
+
+
+def cmd_new_upload_token() -> None:
+    load_config()
+    path = os.path.join(data_dir(), "config.json")
+    with open(path, encoding="utf-8-sig") as f:
+        cfg = json.load(f)
+    cfg["token"] = secrets.token_urlsafe(24)
+    _fsync_write(path, json.dumps(cfg, indent=2, ensure_ascii=False).encode("utf-8"))
+    print("Done. A running server switches within seconds. The watch cannot sync until you run "
+          "tools/configure_watch.py and install the rebuilt app; its recordings are kept.")
 
 
 def cmd_set_key() -> None:
@@ -186,6 +225,7 @@ def main() -> None:
     sub.add_parser("token")
     sub.add_parser("read-token")
     sub.add_parser("set-key")
+    sub.add_parser("new-upload-token")
     pi = sub.add_parser("import")
     pi.add_argument("file")
     pi.add_argument("--start", default="")
@@ -210,6 +250,8 @@ def main() -> None:
     elif a.cmd == "retry":
         if not Store(data_dir()).retry(a.rid):
             sys.exit("No recording with id " + a.rid)
+    elif a.cmd == "new-upload-token":
+        cmd_new_upload_token()
     elif a.cmd == "set-key":
         cmd_set_key()
 

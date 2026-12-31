@@ -35,13 +35,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .store import Store, StoreError, clean_local, day_of, is_disk_full
+from .store import Limits, Store, StoreError, clean_local, day_of, is_disk_full
 
 log = logging.getLogger("thoughtband.server")
 MAX_BODY = 64 * 1024 * 1024
 UNAUTH_UPLOAD_BODY = 4 * 1024 * 1024  # DuDu sends its key inside the body; 60 s of Opus is far below this
 PUBLIC_MAX_BODY = 64 * 1024           # a watch chunk is 12 KB raw, 16 KB as base64
-PUBLIC_MAX_STAGED = 512 * 1024 * 1024
+# Far above normal use (30 minutes of recording is 5 to 15 MB); config.json can change the last three.
+PUBLIC_LIMITS = Limits(staged=512 * 2 ** 20, daily_bytes=1024 * 2 ** 20, daily_seconds=12 * 3600, total_bytes=50 * 2 ** 30)
 HEADER_SECONDS = 15    # to send the request line and headers
 BODY_SECONDS = 120     # to send the body
 SOCKET_SECONDS = 30    # longest silence on a connection
@@ -52,12 +53,17 @@ VERSION = "0.1.0"
 DUDU_NAME = re.compile(r"record_(\d{8})_(\d{6})")
 
 
+STATUS = {"RID_CONFLICT": 409, "TOO_LARGE": 413, "STAGING_FULL": 507, "STORAGE_LIMIT": 507, "DAILY_LIMIT": 507}
+
+
 class App:
     """Two secrets: the upload token is built into the watch app (and therefore also
     uploaded to Zepp by `zeus preview`), so it can only add recordings. Reading the
     journal needs the read token, which stays on the Mac and the iPhone."""
 
-    def __init__(self, store: Store, upload_token: str, read_token: str, worker=None, upload_only: bool = False):
+    def __init__(self, store: Store, upload_token: str, read_token: str, worker=None, upload_only: bool = False,
+                 limits: Limits = PUBLIC_LIMITS):
+        self.limits = limits if upload_only else None
         self.upload_only = upload_only
         self._penalty = threading.BoundedSemaphore(BAD_TOKEN_WAITERS)
         self.store = store
@@ -170,11 +176,13 @@ def make_handler(app: App):
                     raise
                 except StoreError as e:
                     log.warning("%s rejected: %s %s", ascii(path), e.code, e)
-                    status = {"RID_CONFLICT": 409, "STAGING_FULL": 507}.get(e.code, 400)
+                    status = STATUS.get(e.code, 400)
                     self._send(status, {"ok": False, "error": e.code, "detail": str(e)})
                 except (binascii.Error, ValueError, TypeError, OverflowError) as e:
                     self._send(400, {"ok": False, "error": "BAD_REQUEST", "detail": str(e)[:200]})
                 except Exception as e:
+                    if self.connection.fileno() == -1:
+                        raise ConnectionError("dropped for being too slow")
                     log.exception("unhandled error on %s", ascii(path))
                     full = is_disk_full(e)
                     self._send(507 if full else 500, {"ok": False, "error": "DISK_FULL" if full else "SERVER_ERROR"})
@@ -232,11 +240,10 @@ def make_handler(app: App):
             if path == "/v1/chunk":
                 data = base64.b64decode(body.get("data") or "", validate=True)
                 return self._send(200, app.store.put_chunk(
-                    body.get("rid"), body.get("idx"), body.get("total"), data,
-                    max_staged=PUBLIC_MAX_STAGED if app.upload_only else None))
+                    body.get("rid"), body.get("idx"), body.get("total"), data, limits=app.limits))
             meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
             res = app.store.commit(body.get("rid"), int(body.get("total")), int(body.get("size")),
-                                   body.get("crc32"), meta, source=meta.get("source") or "bip6")
+                                   body.get("crc32"), meta, source=meta.get("source") or "bip6", limits=app.limits)
             log.info("committed %s (%d bytes, already=%s)", res["rid"], res["bytes"], res["already_committed"])
             app.kick()
             return self._send(200, res)
@@ -334,8 +341,11 @@ class Server(ThreadingHTTPServer):
     # On Windows, SO_REUSEADDR would let a second copy of the server share the port and steal requests.
     allow_reuse_address = os.name != "nt"
     allow_reuse_port = False
+    request_queue_size = 128  # the default of 5 drops real requests during a burst
 
-    def __init__(self, address: Tuple[str, int], handler):
+    def __init__(self, address: Tuple[str, int], handler, app: App):
+        self.app = app
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)  # one per handler thread
         self._lock = threading.Lock()
         self._open: Dict[socket.socket, Optional[float]] = {}  # connection -> time by which it must have sent more
         super().__init__(address, handler)
@@ -351,18 +361,31 @@ class Server(ThreadingHTTPServer):
                 self._open[conn] = time.monotonic() + seconds if seconds else None
 
     def process_request(self, request, client_address):
-        with self._lock:
-            if len(self._open) >= MAX_CONNECTIONS:
-                # Drop the connection that has been stalling longest, so idle ones cannot keep the watch out.
+        """Start a thread, but never more than MAX_CONNECTIONS: when full, drop the connection that has been
+        stalling longest, so idle ones cannot keep the watch out, and wait for its thread to end."""
+        if not self._slots.acquire(blocking=False):
+            with self._lock:
                 waiting = [(t, c) for c, t in self._open.items() if t is not None]
-                victim = min(waiting, key=lambda x: x[0])[1] if waiting else None
-                if victim is not None:
-                    del self._open[victim]
+                if waiting:
+                    victim = min(waiting, key=lambda x: x[0])[1]
+                    self._open[victim] = None
                     _cut(victim)
-                else:
-                    _cut(request)
+            if not self._slots.acquire(timeout=2):
+                self.shutdown_request(request)
+                return
+        with self._lock:
             self._open[request] = time.monotonic() + HEADER_SECONDS
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def shutdown_request(self, request):
         with self._lock:
@@ -378,7 +401,7 @@ class Server(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         e = sys.exc_info()[1]
-        if isinstance(e, (ConnectionError, TimeoutError, socket.timeout)):
+        if isinstance(e, (ConnectionError, TimeoutError, socket.timeout)) or request.fileno() == -1:
             log.info("connection lost: %s", e)
         else:
             log.exception("error on a connection")
@@ -390,10 +413,18 @@ def _cut(conn) -> None:
         conn.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
+    if os.name == "nt":
+        # There, shutdown() does not wake a thread that is waiting to read; closing the handle does.
+        # detach() first, so that thread finds an invalid socket and never a reused number.
+        try:
+            socket.close(conn.detach())
+        except OSError:
+            pass
 
 
 def serve(store: Store, upload_token: str, read_token: str, host: str, port: int,
-          worker=None, upload_only: bool = False) -> Server:
+          worker=None, upload_only: bool = False, limits: Limits = PUBLIC_LIMITS) -> Server:
     if upload_only and (len(upload_token or "") < 20 or upload_token == read_token):
         raise ValueError("upload_port needs a long random token that differs from read_token")
-    return Server((host, port), make_handler(App(store, upload_token, read_token, worker, upload_only)))
+    app = App(store, upload_token, read_token, worker, upload_only, limits)
+    return Server((host, port), make_handler(app), app)

@@ -8,7 +8,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import groq, zepp_opus
-from .store import Store, _fsync_write
+from .store import MAX_RECORDING_SECONDS, Store, _fsync_write
 
 log = logging.getLogger("thoughtband.worker")
 PUBLISH_RETRY_S = 300
@@ -32,7 +32,7 @@ class Worker(threading.Thread):
         self._local = None
         if config.get("transcriber", "groq") == "local":
             from .local_whisper import LocalWhisper
-            self._local = LocalWhisper(config, os.path.join(store.data_dir, "logs"))
+            self._local = LocalWhisper(config, store.data_dir)
         elif config.get("transcriber", "groq") != "groq":
             raise ValueError('config "transcriber" must be "groq" or "local"')
 
@@ -43,6 +43,8 @@ class Worker(threading.Thread):
             self._local.close()
 
     def run(self) -> None:
+        if self._local:
+            self._local.clean()
         while not self._stopping.is_set():
             wait = self.interval
             try:
@@ -57,6 +59,7 @@ class Worker(threading.Thread):
 
     def run_once(self) -> int:
         self.export_pending()
+        self.store.expire_staging()
         done = self._transcribe_due()
         if self._local:
             self._local.close_if_idle()
@@ -94,7 +97,11 @@ class Worker(threading.Thread):
         """Transcribe one recording. Returns seconds to wait before trying any other (usually 0)."""
         rid = row["rid"]
         try:
-            packets, _ = zepp_opus.parse_packets(self.store.raw_bytes(row))
+            raw = self.store.raw_bytes(row)
+            if zepp_opus.measure(raw, MAX_RECORDING_SECONDS)[2]:  # stored by an older version, or tb.py retry
+                self.store.mark_too_long(rid)
+                return 0
+            packets, _ = zepp_opus.parse_packets(raw)
             duration = zepp_opus.duration_seconds(packets)
             started = time.time()
             result, model = self._transcribe(row, packets, key)

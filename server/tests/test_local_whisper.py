@@ -24,6 +24,8 @@ for line in sys.stdin:
     assert open(req["audio"], "rb").read(4) == b"OggS"
     if mode == "crash":
         os._exit(3)
+    if mode == "hang":
+        import time; time.sleep(60)
     if mode == "oom":
         out = {"error": "CUDA out of memory", "oom": True}
     elif mode == "silence":
@@ -106,6 +108,26 @@ class LocalTest(Base):
         self.worker._local.idle_s = 0
         self.worker.run_once()
         self.assertIsNotNone(child.poll())
+
+    def test_audio_copies_stay_in_the_data_folder_and_are_cleaned_up(self):
+        tmp = os.path.join(self.dir, "tmp")
+        with mock.patch.object(local_whisper.os, "remove", side_effect=OSError("killed here")):
+            self.run_again()
+        self.assertEqual(len(os.listdir(tmp)), 1)
+        w = Worker(self.store, {"transcriber": "local", "local_model": self.tmp})
+        w.start()
+        w.stop()
+        w.join(10)
+        self.assertEqual(os.listdir(tmp), [])
+
+    def test_recording_that_takes_too_long_is_stopped(self):
+        with mock.patch.object(local_whisper, "TIME_LIMIT_S", 0.5):
+            self.mode("hang")
+            start = time.time()
+            row = self.run_again()
+        self.assertLess(time.time() - start, 15)
+        self.assertEqual(row["status"], "failed")
+        self.assertIsNone(self.worker._local._child)
 
     def test_choice_of_transcriber(self):
         self.assertIsNone(Worker(self.store, {})._local)  # configs from before the setting existed

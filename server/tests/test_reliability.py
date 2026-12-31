@@ -668,10 +668,8 @@ class PublicPortTest(HttpBase):
     def test_body_and_staging_limits(self):
         big = {"rid": "a", "idx": 0, "total": 1, "data": "A" * 70000}
         self.assertEqual(self.call("POST", "/v1/chunk", big, self.UP)[1]["error"], "BAD_BODY_SIZE")
-        with mock.patch.object(server, "PUBLIC_MAX_STAGED", 40000):
-            codes = [self.call("POST", "/v1/chunk", {"rid": "a%d" % i, "idx": 0, "total": 2, "data": "AAAA"}, self.UP)[0]
-                     for i in range(8)]
-        self.assertEqual((codes[0], codes[-1]), (200, 507))
+        self.assertEqual(self.call("POST", "/v1/commit", {"rid": "a", "total": 9, "size": 10 ** 9}, self.UP),
+                         (413, {"ok": False, "error": "TOO_LARGE", "detail": "TOO_LARGE"}))
 
     def test_wrong_tokens_wait_and_the_watch_does_not(self):
         with mock.patch.object(server, "BAD_TOKEN_DELAY", 1.5):
